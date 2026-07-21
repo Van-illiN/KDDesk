@@ -1,0 +1,45 @@
+# Пример systemd unit для сигнального сервера KDDesk (этап 7.0 -
+# подготовка, реально проверяется только на VPS, TODO(этап 7)).
+#
+# Использовать: скопировать на сервер как
+# /etc/systemd/system/kddesk-signaling.service, поправить пути (User,
+# WorkingDirectory, ExecStart), создать /etc/kddesk/signaling.env (см.
+# EnvironmentFile ниже и deploy/DEPLOY.md для списка переменных), затем:
+#   systemctl daemon-reload
+#   systemctl enable --now kddesk-signaling
+
+[Unit]
+Description=KDDesk signaling server
+After=network.target
+
+[Service]
+# Не root - сервис не должен работать с правами суперпользователя,
+# слушает на непривилегированном порту (8000), reverse-proxy (Caddy/nginx)
+# отдельно слушает 443.
+User=kddesk
+Group=kddesk
+
+WorkingDirectory=/opt/kddesk/signaling-server
+
+# env-переменные (KDDESK_STUN_URLS/KDDESK_TURN_URLS/KDDESK_TURN_SECRET/
+# KDDESK_TURN_TTL_SECONDS) - см. signaling-server/app/config.py и
+# deploy/DEPLOY.md. Файл должен быть читаем только владельцем (chmod 600) -
+# в нём лежит TURN-секрет.
+EnvironmentFile=/etc/kddesk/signaling.env
+
+# uv должен быть установлен и доступен пользователю kddesk (или укажи
+# полный путь к venv/uvicorn напрямую, если предпочитаешь без uv в
+# продакшне).
+ExecStart=/usr/bin/env uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+Restart=on-failure
+RestartSec=5
+
+# Базовая изоляция - сервису не нужен доступ к остальной файловой системе.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/kddesk/signaling-server
+
+[Install]
+WantedBy=multi-user.target

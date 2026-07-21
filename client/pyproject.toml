@@ -1,0 +1,70 @@
+[project]
+name = "remotedesk-client"
+version = "0.1.0"
+description = "RemoteDesk client (screen capture + WebRTC)"
+requires-python = ">=3.11"
+dependencies = [
+    "aiortc>=1.9",
+    "av>=12.0",
+    "numpy>=1.26",
+    "opencv-python>=4.10",
+    "mss>=9.0",
+    "websockets>=12.0",
+    "remotedesk-shared",
+    "PySide6>=6.6",
+    "pynput>=1.7",
+]
+
+[project.optional-dependencies]
+windows = [
+    "dxcam>=0.0.5; sys_platform == 'win32'",
+]
+
+[tool.uv.sources]
+remotedesk-shared = { path = "../shared", editable = true }
+
+[dependency-groups]
+dev = [
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pytest>=8.0",
+    "pyinstaller>=6.10",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: spawns a real signaling-server process and drives full WebRTC negotiation - slow, environment-dependent, excluded from the default run (see addopts)",
+]
+addopts = "-m 'not integration'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# kddesk.spec isn't a normal importable module - PyInstaller execs it
+# with implicit globals (Analysis/PYZ/EXE/COLLECT/SPECPATH) that don't
+# exist anywhere else, so both ruff and mypy would just flag every one of
+# them as undefined. Standard practice for PyInstaller spec files is to
+# treat them as build config, not lint-checked source.
+extend-exclude = ["kddesk.spec"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+mypy_path = ["../shared"]
+exclude = ["^kddesk\\.spec$"]
+
+[[tool.mypy.overrides]]
+module = ["mss.*", "dxcam.*", "cv2.*", "av.*", "aiortc.*", "pynput.*"]
+ignore_missing_imports = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]

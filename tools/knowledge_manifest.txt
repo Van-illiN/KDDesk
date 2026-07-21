@@ -1,0 +1,102 @@
+# Манифест Project knowledge (используется tools/export_knowledge.py).
+#
+# Один путь на строку, относительно корня монорепо (той же папки, где
+# лежит этот tools/). Строки, начинающиеся с #, и пустые строки
+# игнорируются.
+#
+# ПРАВИЛО: этот файл обновляется в той же задаче, где добавляются или
+# удаляются файлы из списка ниже — см. PROJECT_PLAN.md, раздел "Правила
+# при ответах". Манифест не должен отставать от кода.
+
+# --- client/app: консольные точки входа + логирование ---
+client/app/__init__.py
+client/app/config.py
+client/app/host.py
+client/app/controller.py
+client/app/identity.py
+client/app/logging_config.py
+client/app/paths.py
+
+# --- client/app/capture: захват экрана ---
+client/app/capture/__init__.py
+client/app/capture/base.py
+client/app/capture/benchmark.py
+client/app/capture/dxcam_capture.py
+client/app/capture/factory.py
+client/app/capture/mss_capture.py
+
+# --- client/app/gui: PySide6 GUI ---
+client/app/gui/__init__.py
+client/app/gui/__main__.py
+client/app/gui/async_bridge.py
+client/app/gui/confirm_dialog.py
+client/app/gui/connect_screen.py
+client/app/gui/host_screen.py
+client/app/gui/main_window.py
+client/app/gui/start_screen.py
+client/app/gui/viewer_window.py
+
+# --- client/app/input: инжект мыши/клавиатуры ---
+client/app/input/__init__.py
+client/app/input/_screen.py
+client/app/input/base.py
+client/app/input/factory.py
+client/app/input/keyboard_hook.py
+client/app/input/pynput_injector.py
+client/app/input/windows_injector.py
+
+# --- client/app/webrtc: сигналинг-клиент, сессии, ICE, верификация ---
+client/app/webrtc/__init__.py
+client/app/webrtc/controller_session.py
+client/app/webrtc/host_session.py
+client/app/webrtc/ice_config.py
+client/app/webrtc/input_channel.py
+client/app/webrtc/reconnecting_controller.py
+client/app/webrtc/signaling.py
+client/app/webrtc/track.py
+client/app/webrtc/verification.py
+
+# --- client/tests ---
+client/tests/conftest.py
+client/tests/test_async_bridge.py
+client/tests/test_concurrent_connect_stop.py
+client/tests/test_config.py
+client/tests/test_dispatch_input_event.py
+client/tests/test_duplicate_device_id.py
+client/tests/test_identity.py
+client/tests/test_input_event_serialization.py
+client/tests/test_keyboard_hook.py
+client/tests/test_reconnect_after_stop.py
+client/tests/test_verification.py
+
+# --- signaling-server/app ---
+signaling-server/app/__init__.py
+signaling-server/app/config.py
+signaling-server/app/connection_manager.py
+signaling-server/app/main.py
+signaling-server/app/models.py
+signaling-server/app/rate_limiter.py
+signaling-server/app/turn_credentials.py
+
+# --- signaling-server/tests ---
+signaling-server/tests/test_connection_manager.py
+signaling-server/tests/test_rate_limiter.py
+signaling-server/tests/test_turn_credentials.py
+
+# --- shared ---
+shared/protocol.py
+
+# --- документация и план ---
+CLAUDE.md
+README.md
+PROJECT_PLAN.md
+
+# --- упаковка в .exe ---
+client/kddesk.spec
+client/build.ps1
+client/check_build.py
+
+# --- deploy-заготовки (этап 7.0) ---
+deploy/turnserver.conf.example
+deploy/kddesk-signaling.service.example
+deploy/DEPLOY.md
