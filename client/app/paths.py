@@ -7,6 +7,7 @@ agree on the platform-specific base path without duplicating it.
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -27,3 +28,37 @@ def kddesk_data_dir() -> Path:
         base = os.environ.get("XDG_DATA_HOME")
         root = Path(base) if base else Path.home() / ".local" / "share"
     return root / "KDDesk"
+
+
+def app_resource_path(*parts: str) -> Path:
+    """Resolve a path to a bundled read-only resource (e.g. ``kddesk.ico``,
+    see ``app/gui/tray.py``) - works identically whether running from
+    source or from the PyInstaller-frozen ``.exe`` (project plan, stage
+    8Г).
+
+    ``sys._MEIPASS`` is set by PyInstaller for both onefile and onedir
+    builds (onedir: the ``_internal`` directory next to the ``.exe`` -
+    see ``kddesk.spec``, which puts matching ``datas=`` entries there).
+    Read through ``getattr`` rather than ``sys._MEIPASS`` directly - the
+    attribute only exists in a frozen build, so referencing it unconditionally
+    would fail ``mypy --strict`` (attr-defined) when checked against a
+    normal, unfrozen ``sys`` module.
+    """
+    meipass = getattr(sys, "_MEIPASS", None)
+    base = Path(meipass) if meipass is not None else Path(__file__).resolve().parent.parent
+    return base.joinpath(*parts)
+
+
+def update_download_dir() -> Path:
+    """Scratch directory for a downloaded installer (project plan, stage
+    8Д.1) - ``tempfile.gettempdir()``, not ``kddesk_data_dir()``: the
+    downloaded ``.exe`` is disposable (deleted once ``consume_install_result``
+    reads it back, see ``app/updater.py``) and must never share a directory
+    with persistent per-user data like identity/trust records.
+
+    ``tempfile.gettempdir()`` rather than the raw ``%TEMP%`` environment
+    variable - the former already handles the platform-specific fallbacks
+    (and is what the rest of the standard library assumes), so there's no
+    reason to re-derive them by hand here.
+    """
+    return Path(tempfile.gettempdir()) / "KDDesk-update"
