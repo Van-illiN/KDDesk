@@ -5,10 +5,22 @@ description = "RemoteDesk shared protocol definitions"
 requires-python = ">=3.11"
 dependencies = ["pydantic>=2.7"]
 
+# update_manifest.py needs cryptography (Ed25519), protocol.py does not.
+# Kept out of the required dependencies on purpose: signaling-server also
+# depends on this package and only ever imports protocol.py - it should
+# not grow a crypto dependency it never uses. The client asks for this
+# extra implicitly by declaring cryptography itself (see
+# client/pyproject.toml).
+[project.optional-dependencies]
+signing = ["cryptography>=42"]
+
 [dependency-groups]
 dev = [
     "ruff>=0.6",
     "mypy>=1.11",
+    # So `uv run mypy protocol.py update_manifest.py` can resolve the
+    # imports in update_manifest.py without installing the extra.
+    "cryptography>=42",
 ]
 
 [tool.ruff]
@@ -29,5 +41,5 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-include = ["protocol.py", "py.typed"]
+include = ["protocol.py", "update_manifest.py", "py.typed"]
 

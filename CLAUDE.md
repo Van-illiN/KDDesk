@@ -29,6 +29,34 @@ shared/               protocol.py — общий формат сообщений
   `remotedesk-shared`, `remotedesk-signaling-server`) — внутренние
   идентификаторы, сознательно не переименованы при переходе продукта на
   имя KDDesk (этап 7.0) — пользователь их не видит.
+  ## Версии сборки
+
+Разряды X.Y.Z — не классический semver (закреплено в `PROJECT_PLAN.md`,
+этап 8Д):
+
+| Разряд | Смысл | `min_supported_version` |
+|---|---|---|
+| Z | фиксы, обновление необязательно | переносится с сервера без изменений |
+| Y | важное изменение, обновиться нужно | = новая версия |
+| X | слом протокола, сборки разных X не соединяются | = новая версия |
+
+- `min_supported_version` выводится из того, какой разряд изменился.
+  **Выбор разряда — решение человека, автоинкремента нет**: по дифу не
+  видно, что правка в `verification.py` ломает канал `auth`, а правка в
+  `viewer_window.py` — нет.
+- Источник истины — `client/app/version.py` (`__version__`).
+  `client/pyproject.toml` `[project].version` поднимается тем же
+  коммитом, расхождение ловит `client/tests/test_version.py`.
+  `installer.iss` берёт версию из `build.ps1` через `KDDESK_VERSION`;
+  имя папки установки версию не содержит — иначе ломаются обновление,
+  автозапуск и разрешения фаервола.
+- Изменения только в документации версию **не поднимают**.
+- Страховка в `release.ps1`: если с прошлого git-тега менялись
+  `shared/protocol.py`, `client/app/webrtc/verification.py` или
+  `client/app/webrtc/host_session.py`, а поднят только Z — выкладка
+  отклоняется до явного `-Force`.
+- **Каждый отчёт по задаче заканчивается разделом «Версия сборки»** — см.
+  раздел «Правила процесса».
 
 ## Команды
 
@@ -37,7 +65,8 @@ shared/               protocol.py — общий формат сообщений
 ```powershell
 uv run ruff check .
 uv run ruff format --check .
-uv run mypy app        # в shared/ — uv run mypy protocol.py
+uv run mypy app        # в client/ — uv run mypy app release_tools.py gen_release_key.py
+                       # в shared/ — uv run mypy protocol.py update_manifest.py
 uv run pytest
 ```
 
@@ -98,9 +127,10 @@ uv run python tools/export_knowledge.py
 - **`tools/knowledge_manifest.txt` и статус в `PROJECT_PLAN.md`
   обновляются в той же задаче**, где добавляются/удаляются файлы — не
   отдельным шагом позже.
-- Каждый отчёт по задаче заканчивается разделом «Что добавить в Project
-  knowledge».
+
 - `README.md` и `PROJECT_PLAN.md` — на русском.
+- Каждый отчёт по задаче заканчивается двумя разделами: «Версия сборки»
+  (см. ниже) и «Что добавить в Project knowledge».
 
 ## Текущий этап
 

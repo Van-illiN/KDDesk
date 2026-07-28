@@ -21,11 +21,13 @@ silently missed just because the user wasn't looking at the host screen.
 import asyncio
 import concurrent.futures
 import logging
+from pathlib import Path
 
 from aiortc.mediastreams import MediaStreamTrack
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QCloseEvent
-from PySide6.QtWidgets import QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QStackedWidget, QVBoxLayout, QWidget
+from update_manifest import UpdateManifest
 
 from app.config import ClientConfig
 from app.gui.async_bridge import AsyncBridge
@@ -36,10 +38,23 @@ from app.gui.host_screen import HostScreen
 from app.gui.password_dialog import PasswordPromptDialog
 from app.gui.start_screen import StartScreen
 from app.gui.tray import SystemTray
+from app.gui.update_banner import UpdateBanner
+from app.gui.update_confirm_dialog import UpdateConfirmDialog
 from app.gui.viewer_window import ViewerWindow
 from app.identity import DeviceIdentity
 from app.thumbnails import save_thumbnail
 from app.trust import TrustStore
+from app.updater import (
+    CheckOutcome,
+    InstallResult,
+    UnsupportedFormat,
+    UpdateAvailable,
+    UpdateDownloadError,
+    Updater,
+    install_result_message,
+    load_update_state,
+    mark_tray_notified,
+)
 from app.webrtc.controller_session import ControllerSession
 from app.webrtc.host_session import HostSession
 from app.webrtc.reconnecting_controller import ReconnectingController
@@ -67,6 +82,9 @@ class MainWindow(QWidget):
     _host_confirm_requested = Signal(str, object)  # sender_id, concurrent.futures.Future[bool]
     # attempts_remaining, is_retry, concurrent.futures.Future[str | None]
     _password_requested = Signal(object, object, object)
+    _update_check_result = Signal(object)  # CheckOutcome
+    _download_finished = Signal(object)  # concurrent.futures.Future[Path]
+    _watcher_spawned = Signal(object)  # concurrent.futures.Future[None]
 
     def __init__(
         self,
@@ -75,6 +93,8 @@ class MainWindow(QWidget):
         identity: DeviceIdentity,
         host_session: HostSession,
         trust_store: TrustStore,
+        updater: Updater | None = None,
+        install_result: InstallResult | None = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
@@ -82,6 +102,11 @@ class MainWindow(QWidget):
         self._identity = identity
         self._host_session = host_session
         self._trust_store = trust_store
+        self._updater = updater
+        # Project plan, stage 8Д.1 - the manifest from the most recent
+        # UpdateAvailable check result, so a later "Обновить" click has
+        # something to act on without re-checking.
+        self._pending_manifest: UpdateManifest | None = None
         # Set via set_tray() right after construction (app/gui/__main__.py) -
         # SystemTray itself needs a reference to this window, so building
         # both at once here would be circular; None until then just means
@@ -92,10 +117,31 @@ class MainWindow(QWidget):
         self.resize(480, 320)
 
         self._stack = QStackedWidget()
+        self._update_banner = UpdateBanner()
+        self._update_banner.update_clicked.connect(self._on_update_clicked)
+        self._update_banner.later_clicked.connect(self._on_later_clicked)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self._stack)
+        layout.addWidget(self._update_banner)
+
+        self._update_check_result.connect(self._on_update_check_result)
+        self._download_finished.connect(self._on_download_finished)
+        self._watcher_spawned.connect(self._on_watcher_spawned)
+        if updater is not None:
+            updater.on_check_result = self._update_check_result.emit
+
+        # Project plan, stage 8Д.1 - a leftover result from an update
+        # attempted just before this process started (see
+        # consume_install_result() in app/gui/__main__.py). A successful
+        # install has nothing to show (the app already restarted because of
+        # it); anything else surfaces as an error banner right away.
+        if install_result is not None:
+            message = install_result_message(install_result)
+            if message is not None:
+                self._update_banner.show_error(message)
 
         self._viewer: ViewerWindow | None = None
         self._active_wrapper: ReconnectingController | None = None
@@ -349,6 +395,95 @@ class MainWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _has_active_session(self) -> bool:
+        """True if there's a live session (incoming or outgoing) that
+        clicking "Обновить" would drop (project plan, stage 8Д.1)."""
+        return (
+            self._active_wrapper is not None
+            or self._viewer is not None
+            or self._host_session.current_status[0] in ("connected", "connected_trusted", "pending")
+        )
+
+    def _on_update_check_result(self, outcome: CheckOutcome) -> None:
+        if isinstance(outcome, UpdateAvailable):
+            self._pending_manifest = outcome.manifest
+            if not self.isVisible() and self._tray is not None:
+                state = load_update_state()
+                if state.notified_tray_version != outcome.manifest.version:
+                    self._tray.showMessage(
+                        "KDDesk", f"Доступна новая версия KDDesk {outcome.manifest.version}."
+                    )
+                    mark_tray_notified(None, outcome.manifest.version)
+            self._update_banner.show_update(outcome.manifest, outcome.allow_later)
+        elif isinstance(outcome, UnsupportedFormat):
+            self._pending_manifest = None
+            self._update_banner.show_unsupported_format()
+        else:
+            self._pending_manifest = None
+            self._update_banner.hide()
+
+    def _on_update_clicked(self) -> None:
+        if self._updater is None or self._pending_manifest is None:
+            return
+        manifest = self._pending_manifest
+        if self._has_active_session():
+            dialog = UpdateConfirmDialog(self)
+
+            def on_answered(confirmed: bool) -> None:
+                if confirmed:
+                    self._start_update(manifest)
+
+            dialog.answered.connect(on_answered)
+            dialog.open()
+            return
+        self._start_update(manifest)
+
+    def _on_later_clicked(self) -> None:
+        if self._updater is not None and self._pending_manifest is not None:
+            self._updater.deferred_version = self._pending_manifest.version
+        self._update_banner.hide()
+
+    def _start_update(self, manifest: UpdateManifest) -> None:
+        assert self._updater is not None
+        self._update_banner.show_downloading()
+        future = self._bridge.submit(self._updater.download(manifest))
+        future.add_done_callback(lambda f: self._download_finished.emit(f))
+
+    def _on_download_finished(self, future: "concurrent.futures.Future[Path]") -> None:
+        assert self._updater is not None
+        exc = future.exception()
+        if exc is not None:
+            logger.error("Update download failed", exc_info=exc)
+            message = (
+                str(exc)
+                if isinstance(exc, UpdateDownloadError)
+                else "Не удалось скачать обновление."
+            )
+            self._update_banner.show_error(message)
+            return
+        installer_path = future.result()
+        manifest = self._pending_manifest
+        assert manifest is not None
+        watcher_future = self._bridge.submit(
+            self._updater.spawn_watcher(installer_path, manifest.sha256)
+        )
+        watcher_future.add_done_callback(lambda f: self._watcher_spawned.emit(f))
+
+    def _on_watcher_spawned(self, future: "concurrent.futures.Future[None]") -> None:
+        exc = future.exception()
+        if exc is not None:
+            logger.error("Failed to spawn the update watcher", exc_info=exc)
+            self._update_banner.show_error("Не удалось запустить обновление.")
+            return
+        # Runs on the GUI thread (this slot was reached via a Qt signal) -
+        # QApplication.quit() from the background asyncio thread would be
+        # the same class of bug stage 7Ф fixed for AsyncBridge, so this is
+        # the one and only place that's allowed to call it after a watcher
+        # spawn (see Updater.spawn_watcher's docstring).
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         # Project plan, stage 8В: closing the window ('X') minimizes to

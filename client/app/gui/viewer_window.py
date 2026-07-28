@@ -162,6 +162,13 @@ class ViewerWindow(QWidget):
         self._pixmap: QPixmap | None = None
         self._display_rect = QRect()
         self._consume_future: concurrent.futures.Future[None] | None = None
+        # Project plan, stage 8Е.3: the owner (MainWindow._on_viewer_closed)
+        # reads this once, on close, to save an outgoing-connection
+        # thumbnail - plain reference assignment overwritten every frame
+        # from _consume_track's background thread, same atomic-under-the-
+        # GIL reasoning already used elsewhere in this file for cross-thread
+        # fields (see _held_keys' comment).
+        self._last_frame_rgb: npt.NDArray[np.uint8] | None = None
 
         # Called (with no arguments) when the window is closed, so the
         # owner (app/gui/main_window.py, or app/controller.py's console
@@ -211,12 +218,19 @@ class ViewerWindow(QWidget):
     def start_consuming(self, track: MediaStreamTrack) -> None:
         self._consume_future = self._bridge.submit(self._consume_track(track))
 
+    def last_frame(self) -> npt.NDArray[np.uint8] | None:
+        """The most recently decoded frame (RGB), or ``None`` if none has
+        arrived yet - project plan, stage 8Е.3, used by MainWindow to save
+        an outgoing-connection thumbnail on close."""
+        return self._last_frame_rgb
+
     async def _consume_track(self, track: MediaStreamTrack) -> None:
         try:
             while True:
                 frame = await track.recv()
                 assert isinstance(frame, VideoFrame)
                 image = cast("npt.NDArray[np.uint8]", frame.to_ndarray(format="rgb24"))
+                self._last_frame_rgb = image
                 height, width, _ = image.shape
                 qimage = QImage(
                     image.tobytes(), width, height, width * 3, QImage.Format.Format_RGB888

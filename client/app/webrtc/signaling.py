@@ -113,6 +113,14 @@ class SignalingClient:
                     logger.debug("No handler registered for message type %s", message.type)
         except websockets.ConnectionClosed:
             logger.info("Signaling connection closed")
+        except asyncio.CancelledError:
+            # The listen task was cancelled (close() below, or the event loop
+            # shutting down) - that's a deliberate stop, never a network
+            # drop, so don't let the finally treat it as one and kick off a
+            # reconnect. (close() also sets _closing, but a bare loop-shutdown
+            # cancel does not - this makes both cases behave the same.)
+            self._closing = True
+            raise
         finally:
             # Only fire for an *unexpected* drop - close() sets _closing
             # before cancelling this task, so a deliberate shutdown doesn't
@@ -176,7 +184,7 @@ class SignalingClient:
         )
 
     async def send_connect_declined(
-        self, target_id: str, reason: Literal["declined", "timeout", "busy"]
+        self, target_id: str, reason: Literal["declined", "timeout", "busy", "not_accepting"]
     ) -> None:
         await self._send(
             SignalingMessage(

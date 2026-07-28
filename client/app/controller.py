@@ -7,12 +7,16 @@ host's screen in a PySide6 window and forwards mouse/keyboard input from
 that window back to the host over a WebRTC DataChannel (see
 app/gui/viewer_window.py and app/webrtc/controller_session.py).
 
---password is required (project plan, stage 5) and must match the host's -
-it's never sent over the network, only used to derive an HMAC exchanged
-over a dedicated "auth" DataChannel (see app/webrtc/verification.py). If it
-doesn't match, the connection is dropped with a deliberately vague error
-(so a wrong-password attempt can't tell whether the password or something
-else failed).
+--password (project plan, stage 5) must match the host's - it's never sent
+over the network, only used to derive an HMAC exchanged over a dedicated
+"auth" DataChannel (see app/webrtc/verification.py). If it doesn't match,
+the connection is dropped with a deliberately vague error (so a
+wrong-password attempt can't tell whether the password or something else
+failed). Optional as of project plan, stage 8Б followup: omitting it skips
+the password exchange entirely and relies solely on the trust
+(challenge-response signature) route, which only ever succeeds against a
+host that has already marked this device's identity trusted - anyone else
+gets refused, same as a wrong password would.
 
 This console entry point uses ControllerSession directly and does NOT get
 the automatic reconnect-after-drop behavior added in stage 6A (see
@@ -25,6 +29,7 @@ Usage:
 """
 
 import argparse
+import dataclasses
 import logging
 import sys
 
@@ -34,7 +39,7 @@ from PySide6.QtWidgets import QApplication
 
 from app.gui.async_bridge import AsyncBridge
 from app.gui.viewer_window import ViewerWindow
-from app.identity import load_or_create_identity
+from app.identity import is_valid_device_id, load_or_create_identity
 from app.webrtc.controller_session import ControllerSession
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -62,14 +67,22 @@ def main() -> None:
     parser.add_argument("--target-id", required=True, help="Device ID of the host to connect to")
     parser.add_argument(
         "--password",
-        required=True,
-        help="Access password - must match the host's (see app/webrtc/verification.py)",
+        required=False,
+        default=None,
+        help=(
+            "Access password - must match the host's (see app/webrtc/verification.py). "
+            "Omit to rely solely on trust (challenge-response signature) verification "
+            "- only works against a host that already trusts this device's identity."
+        ),
     )
     args = parser.parse_args()
     # Same persistent identity as the GUI (project plan, stage 8А) - see
     # app/host.py's console entry point for the same reasoning.
     identity = load_or_create_identity()
-    device_id = args.device_id or identity.device_id
+    if args.device_id is not None:
+        if not is_valid_device_id(args.device_id):
+            parser.error("--device-id must be exactly 9 digits with no leading zero")
+        identity = dataclasses.replace(identity, device_id=args.device_id)
 
     app = QApplication(sys.argv)
 
@@ -82,15 +95,14 @@ def main() -> None:
 
     bridge = AsyncBridge()
 
-    session = ControllerSession(
-        args.server, device_id, args.target_id, args.password, identity.fingerprint()
-    )
+    provided_password: str | None = args.password
+    session = ControllerSession(args.server, identity, args.target_id, provided_password)
     window = ViewerWindow(bridge, session.input_channel, session.get_rtt)
     relay = _SessionRelay()
 
     def on_status_change(status: str, message: str) -> None:
         logger.info("[%s] %s", status, message)
-        if status == "failed":
+        if status in ("failed", "cancelled"):
             app.quit()
 
     def on_track(track: MediaStreamTrack) -> None:
@@ -101,6 +113,20 @@ def main() -> None:
     relay.track_received.connect(on_track)
     session.on_status_change = relay.status_changed.emit
     session.on_track = relay.track_received.emit
+
+    async def provide_password(attempts_remaining: int | None, is_retry: bool) -> str | None:
+        # Project plan, stage 8Е: no interactive prompt in the console path
+        # (there's no dialog to show) - --password is tried once, and a
+        # retry always cancels rather than resending a guess that's
+        # already known to be wrong.
+        if is_retry:
+            return None
+        if provided_password is None:
+            logger.error("Host requested a password, but none was provided via --password.")
+            return None
+        return provided_password
+
+    session.on_password_required = provide_password
 
     def on_about_to_quit() -> None:
         try:

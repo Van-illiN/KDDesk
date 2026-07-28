@@ -1143,11 +1143,12 @@ wheels = [
 
 [[package]]
 name = "remotedesk-client"
-version = "0.1.0"
+version = "1.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiortc" },
     { name = "av" },
+    { name = "cryptography" },
     { name = "mss" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -1175,6 +1176,7 @@ dev = [
 requires-dist = [
     { name = "aiortc", specifier = ">=1.9" },
     { name = "av", specifier = ">=12.0" },
+    { name = "cryptography", specifier = ">=42" },
     { name = "dxcam", marker = "sys_platform == 'win32' and extra == 'windows'", specifier = ">=0.0.5" },
     { name = "mss", specifier = ">=9.0" },
     { name = "numpy", specifier = ">=1.26" },
@@ -1203,10 +1205,15 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "pydantic", specifier = ">=2.7" }]
+requires-dist = [
+    { name = "cryptography", marker = "extra == 'signing'", specifier = ">=42" },
+    { name = "pydantic", specifier = ">=2.7" },
+]
+provides-extras = ["signing"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "cryptography", specifier = ">=42" },
     { name = "mypy", specifier = ">=1.11" },
     { name = "ruff", specifier = ">=0.6" },
 ]

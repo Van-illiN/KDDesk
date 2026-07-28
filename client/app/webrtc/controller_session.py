@@ -9,9 +9,10 @@ negotiation code.
 """
 
 import asyncio
+import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 import websockets
 from aiortc import (
@@ -30,23 +31,33 @@ from protocol import (
     SDPPayload,
     SessionEndMessage,
     SignalingMessage,
+    TrustMessage,
 )
 from pydantic import ValidationError
 
+from app.identity import DeviceIdentity
 from app.webrtc.ice_config import build_rtc_configuration
 from app.webrtc.input_channel import InputChannel
 from app.webrtc.signaling import RegistrationRejected, SignalingClient
-from app.webrtc.verification import build_auth_message, extract_fingerprint, verify_auth_message
+from app.webrtc.verification import (
+    build_auth_message,
+    derive_session_key,
+    extract_fingerprint,
+    trust_signed_bytes,
+    verify_auth_message,
+)
 
 logger = logging.getLogger(__name__)
 
 _AUTH_TIMEOUT = 10.0
+_TRUST_TIMEOUT = 10.0
 _PING_TIMEOUT = 2.0
 
 _DECLINE_MESSAGES = {
     "declined": "Хост отклонил подключение.",
     "timeout": "Хост не подтвердил подключение вовремя.",
     "busy": "Хост уже занят другим подключением.",
+    "not_accepting": "Хост сейчас не принимает новые подключения.",
 }
 
 # Status values passed to ControllerSession.on_status_change(status, message):
@@ -54,17 +65,27 @@ _DECLINE_MESSAGES = {
 #   "pending"    - host is showing its confirmation popup
 #   "verifying"  - WebRTC connected, checking the password-derived E2EE handshake
 #   "connected"  - verification passed, video track handed to on_track
+#   "cancelled"  - the user dismissed the password prompt (project plan,
+#                  stage 8Е) - not an error, a deliberate choice; the pc is
+#                  already closed by the time this fires
 #   "failed"     - could not connect, or was declined/timed out/rejected
 #                  (message explains why, human-readable, deliberately vague
 #                  about *which* side of the password check failed)
 StatusCallback = Callable[[str, str], None]
+
+# Called when the host asks for a password over the "auth" channel (project
+# plan, stage 8Е) - attempts_remaining is for display only (counts down 3,
+# 2, 1), is_retry distinguishes a fresh ask from "the previous guess was
+# wrong, try again" so a dialog can show that. Returns the password to try,
+# or None to cancel (see the "cancelled" status above).
+PasswordCallback = Callable[[int | None, bool], Awaitable[str | None]]
 
 
 class ControllerSession:
     """Owns one controller-side WebRTC connection attempt to a single host.
 
     The ``RTCPeerConnection`` and its DataChannels (``input``/``auth``/
-    ``ping``/``control``) are built by :meth:`_setup_peer_connection`,
+    ``trust``/``ping``/``control``) are built by :meth:`_setup_peer_connection`,
     called from :meth:`start` right after the signaling connection is
     established (project plan, stage 7.0) - not eagerly in ``__init__`` as
     before, because building the peer connection needs the ICE server
@@ -107,20 +128,21 @@ class ControllerSession:
     def __init__(
         self,
         server: str,
-        device_id: str,
+        identity: DeviceIdentity,
         target_id: str,
-        password: str,
-        public_key_fingerprint: str | None = None,
+        password: str | None = None,
     ) -> None:
         self.server = server
-        self.device_id = device_id
+        self._identity = identity
+        self.device_id = identity.device_id
         self.target_id = target_id
         self._password = password
-        self._public_key_fingerprint = public_key_fingerprint
 
         self.on_status_change: StatusCallback | None = None
         self.on_track: Callable[[MediaStreamTrack], None] | None = None
         self.on_session_ended: Callable[[], None] | None = None
+        # Project plan, stage 8Е - see PasswordCallback's docstring.
+        self.on_password_required: PasswordCallback | None = None
 
         self._signaling: SignalingClient | None = None
         # Built by _setup_peer_connection(), called from start() once the
@@ -130,12 +152,33 @@ class ControllerSession:
         self._pc: RTCPeerConnection | None = None
         self.input_channel: InputChannel | None = None
         self._auth_channel: RTCDataChannel | None = None
+        self._trust_channel: RTCDataChannel | None = None
         self._ping_channel: RTCDataChannel | None = None
         self._control_channel: RTCDataChannel | None = None
         self._pending_ping: asyncio.Future[str] | None = None
         self._verified = False
         self._pending_track: MediaStreamTrack | None = None
         self.host_ended_session = False
+        # Project plan, stage 8Е: set when the host explicitly refused this
+        # connection (wrong password, exhausted attempts, or a claimed-trust
+        # signature/key check that failed) rather than ending one already in
+        # progress - distinct from host_ended_session, which is specifically
+        # about a deliberate "Остановить" on an already-established session.
+        # ReconnectingController checks this before retrying (see its
+        # should_reconnect) - a refusal like these won't change on its own
+        # within a few seconds' backoff, so retrying would just loop.
+        self.auth_failed = False
+        # Cancelled explicitly in stop() (project plan, stage 8Б) - a
+        # left-running trust-check task still awaiting a "granted" message
+        # that will never come (untrusted/first-ever connection) was found
+        # to make the *host's* pc.close() hang indefinitely (empirically
+        # confirmed - see the diagnosis in this stage's changelog entry;
+        # not fully root-caused inside aiortc's SCTP/DTLS teardown, but
+        # cancelling this task before closing reliably avoids it). _auth_task
+        # (stage 8Е) needs the same treatment now that it can wait on a
+        # human via on_password_required.
+        self._trust_task: asyncio.Task[None] | None = None
+        self._auth_task: asyncio.Task[None] | None = None
 
     def _setup_peer_connection(self, ice_configuration: RTCConfiguration) -> None:
         pc = RTCPeerConnection(configuration=ice_configuration)
@@ -145,6 +188,8 @@ class ControllerSession:
         self.input_channel = InputChannel(data_channel)
         auth_channel = pc.createDataChannel("auth")
         self._auth_channel = auth_channel
+        trust_channel = pc.createDataChannel("trust")
+        self._trust_channel = trust_channel
         ping_channel = pc.createDataChannel("ping")
         self._ping_channel = ping_channel
         control_channel = pc.createDataChannel("control")
@@ -162,10 +207,24 @@ class ControllerSession:
             if isinstance(message, bytes):
                 return
             try:
-                SessionEndMessage.model_validate_json(message)
+                parsed = SessionEndMessage.model_validate_json(message)
             except ValidationError:
                 logger.warning("Invalid control message received, ignoring.")
                 return
+
+            if parsed.reason == "wrong_password":
+                logger.info("Host closed the connection: too many wrong password attempts.")
+                self.auth_failed = True
+                self._set_status("failed", "Превышено количество попыток ввода пароля.")
+                return
+            if parsed.reason == "trust_failed":
+                logger.info("Host closed the connection: trust check failed.")
+                self.auth_failed = True
+                self._set_status(
+                    "failed", "Ключ доверенного устройства изменился - подключение отклонено."
+                )
+                return
+
             logger.info("Host ended the session deliberately.")
             self.host_ended_session = True
             self._set_status("failed", "Хост завершил сессию.")
@@ -193,16 +252,56 @@ class ControllerSession:
 
         @auth_channel.on("open")
         def on_auth_open() -> None:
-            asyncio.ensure_future(self._run_auth())
+            self._auth_task = asyncio.ensure_future(self._run_auth())
+
+        @trust_channel.on("open")
+        def on_trust_open() -> None:
+            self._trust_task = asyncio.ensure_future(self._run_controller_trust())
 
     def _set_status(self, status: str, message: str) -> None:
         if self.on_status_change is not None:
             self.on_status_change(status, message)
 
+    async def _close_pc_after_auth_failure(self) -> None:
+        """Closes ``self._pc`` the same safe way :meth:`stop` does - cancels
+        a still-running ``_trust_task`` first (project plan, stage 8Е).
+
+        A left-running trust-check task was already found once to make
+        ``pc.close()`` hang indefinitely (see ``_trust_task``'s own comment
+        in ``__init__`` for the original diagnosis, from before this
+        method existed) - that fix cancelled it inside :meth:`stop`, but
+        every failure branch in :meth:`_run_auth` closed ``self._pc``
+        directly instead of going through :meth:`stop` (which cancels
+        *and awaits* ``_auth_task`` too - impossible to do to yourself from
+        inside your own coroutine). Confirmed by reproducing the exact same
+        hang from one of these direct-close branches (a cancelled password
+        prompt, with the "trust" channel's own challenge-response still
+        in flight) - this helper is the fix, used everywhere in
+        :meth:`_run_auth` that used to call ``self._pc.close()`` on its own.
+        """
+        if self._trust_task is not None and not self._trust_task.done():
+            self._trust_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._trust_task
+        if self._pc is not None:
+            await self._pc.close()
+
     async def _run_auth(self) -> None:
-        # Only ever scheduled from the "auth" channel's "open" handler,
-        # wired up in _setup_peer_connection() - pc/auth_channel always
-        # exist by the time this runs.
+        """Password-based E2EE verification over the "auth" DataChannel
+        (project plan, stage 8Е rewrite - see ``AuthMessage``'s docstring in
+        ``shared/protocol.py`` for the full sequence/reasoning). Only ever
+        scheduled from the "auth" channel's "open" handler, wired up in
+        _setup_peer_connection() - pc/auth_channel always exist by the time
+        this runs.
+
+        Sequential, not simultaneous: the host now asks for a password only
+        when it needs one, so this waits to be asked first rather than
+        sending a guess up front. A trust-candidate host (see
+        ``HostSession._is_trust_candidate``) may never send anything on this
+        channel at all - entirely normal, the "trust" channel (running
+        independently via ``_run_controller_trust``) decides that
+        connection's fate instead.
+        """
         assert self._pc is not None
         assert self._auth_channel is not None
         assert self._pc.localDescription is not None
@@ -211,47 +310,203 @@ class ControllerSession:
         fp_controller = extract_fingerprint(self._pc.localDescription.sdp)
         if fp_host is None or fp_controller is None:
             self._set_status("failed", "Не удалось проверить сертификат соединения.")
-            await self._pc.close()
+            await self._close_pc_after_auth_failure()
             return
 
-        self._set_status("verifying", "Проверка ключей...")
-
-        received: asyncio.Future[str] = asyncio.get_event_loop().create_future()
+        received: asyncio.Future[AuthMessage] = asyncio.get_event_loop().create_future()
 
         @self._auth_channel.on("message")
         def on_message(message: str | bytes) -> None:
             if isinstance(message, bytes):
                 return
+            try:
+                parsed = AuthMessage.model_validate_json(message)
+            except ValidationError:
+                return
             if not received.done():
-                received.set_result(message)
-
-        own_hmac = build_auth_message("controller", self._password, fp_host, fp_controller)
-        try:
-            self._auth_channel.send(AuthMessage(hmac=own_hmac).model_dump_json())
-        except InvalidStateError:
-            self._set_status("failed", "Соединение закрылось во время проверки ключей.")
-            return
+                received.set_result(parsed)
 
         try:
-            raw = await asyncio.wait_for(received, timeout=_AUTH_TIMEOUT)
-            peer_hmac = AuthMessage.model_validate_json(raw).hmac
-        except (TimeoutError, ValidationError):
-            self._set_status("failed", "Неверный пароль или соединение скомпрометировано.")
-            await self._pc.close()
+            request = await asyncio.wait_for(received, timeout=_AUTH_TIMEOUT)
+        except TimeoutError:
             return
 
-        if not verify_auth_message("host", peer_hmac, self._password, fp_host, fp_controller):
+        self._set_status("verifying", "Проверка ключей...")
+
+        # A pre-supplied password (constructor argument - the GUI's
+        # password field, or the CLI's --password) is tried once before
+        # ever asking on_password_required, saving a round trip through a
+        # dialog for a user who already typed the right one. Reset to None
+        # after any wrong attempt so every later round asks interactively.
+        password = self._password
+        is_retry = False
+
+        while True:
+            if request.type != "password_required":
+                return  # unexpected/malformed - nothing to salvage
+
+            if password is None:
+                if self.on_password_required is None:
+                    return
+                password = await self.on_password_required(request.attempts_remaining, is_retry)
+                if password is None:
+                    self._set_status("cancelled", "Подключение отменено.")
+                    await self._close_pc_after_auth_failure()
+                    return
+
+            # Project plan, stage 8Ж: password can change on every loop
+            # iteration (reset to None above on a wrong guess, re-prompted
+            # via on_password_required), so - unlike the host side, where
+            # the password is fixed for the whole call - the derived key
+            # must be recomputed per attempt too. Run via to_thread - see
+            # verification.py's module docstring for why this must never be
+            # awaited directly on the event loop. The same derived_key is
+            # reused below for verifying the host's returning proof, since
+            # both calls share this iteration's password/fingerprints.
+            derived_key = await asyncio.to_thread(
+                derive_session_key, password, fp_host, fp_controller
+            )
+
+            received = asyncio.get_event_loop().create_future()
+            own_hmac = build_auth_message("controller", derived_key, fp_host, fp_controller)
+            try:
+                self._auth_channel.send(AuthMessage(type="hmac", hmac=own_hmac).model_dump_json())
+            except InvalidStateError:
+                if self._verified:
+                    # The host isn't currently accepting password connections
+                    # at all (project plan, stage 8Б followup) - HostSession's
+                    # own _run_auth returns immediately without ever touching
+                    # this channel when its self.password is None, which can
+                    # tear the channel down before this send. That's not a
+                    # failure: the session already verified via the trust
+                    # route, running independently on the "trust" channel.
+                    logger.info(
+                        "Auth channel unavailable, but the session is already "
+                        "verified via the trust route - ignoring."
+                    )
+                    return
+                self._set_status("failed", "Соединение закрылось во время проверки ключей.")
+                return
+
+            try:
+                response = await asyncio.wait_for(received, timeout=_AUTH_TIMEOUT)
+            except TimeoutError:
+                if self._verified:
+                    # Same reasoning as above: no response at all is exactly
+                    # what a host with no password configured looks like -
+                    # not a wrong-password signal - and the trust route
+                    # already proved this session out.
+                    logger.info(
+                        "Host never responded on the auth channel, but the "
+                        "session is already verified via the trust route - "
+                        "ignoring."
+                    )
+                    return
+                self._set_status("failed", "Хост не ответил вовремя.")
+                await self._close_pc_after_auth_failure()
+                return
+
+            if response.type == "password_required":
+                # Wrong guess - the host is asking again with a decremented
+                # attempts_remaining.
+                request = response
+                password = None
+                is_retry = True
+                continue
+
+            # Deliberately NOT guarded by self._verified like the branches
+            # above: a response that *arrived but didn't match* is a
+            # positive signal of a certificate/password mismatch (a spoofed
+            # or stale host), not an absence of signal - it must never be
+            # suppressed by an unrelated trust-route success.
+            if (
+                response.type == "hmac"
+                and response.hmac is not None
+                and verify_auth_message("host", response.hmac, derived_key, fp_host, fp_controller)
+            ):
+                logger.info("E2EE verification succeeded.")
+                self._mark_verified()
+                return
+
             self._set_status("failed", "Неверный пароль или соединение скомпрометировано.")
-            await self._pc.close()
+            await self._close_pc_after_auth_failure()
             return
 
-        logger.info("E2EE verification succeeded.")
+    def _mark_verified(self) -> None:
+        """Shared success path for both the password (``_run_auth``) and
+        trusted-signature (``_run_controller_trust``) routes (project plan,
+        stage 8Б) - idempotent, since either one can legitimately win the
+        race (the host answers whichever finishes first, but both tasks
+        keep running independently and could both eventually succeed)."""
+        if self._verified:
+            return
         self._verified = True
         assert self.input_channel is not None
         self.input_channel.enabled = True
         self._set_status("connected", "Подключено")
         if self._pending_track is not None and self.on_track is not None:
             self.on_track(self._pending_track)
+
+    async def _run_controller_trust(self) -> None:
+        """Attempts trusted-signature auth over the "trust" channel
+        (project plan, stage 8Б) - always, regardless of whether this
+        device actually *is* trusted by the host (it has no way to know in
+        advance; that's the host's ``TrustStore``'s call, not this side's).
+        Not receiving a challenge, or not receiving "granted" back, are
+        both entirely normal outcomes (not-yet-trusted device, or a
+        never-before-seen host) - this returns quietly either way and lets
+        the password path (``_run_auth``, running concurrently) decide the
+        session's actual outcome.
+        """
+        assert self._pc is not None
+        assert self._trust_channel is not None
+        assert self._pc.localDescription is not None
+        assert self._pc.remoteDescription is not None
+        fp_host = extract_fingerprint(self._pc.remoteDescription.sdp)
+        fp_controller = extract_fingerprint(self._pc.localDescription.sdp)
+        if fp_host is None or fp_controller is None:
+            return  # _run_auth() independently fails the same way
+
+        challenge_received: asyncio.Future[str] = asyncio.get_event_loop().create_future()
+        granted_received: asyncio.Future[None] = asyncio.get_event_loop().create_future()
+
+        @self._trust_channel.on("message")
+        def on_message(message: str | bytes) -> None:
+            if isinstance(message, bytes):
+                return
+            try:
+                parsed = TrustMessage.model_validate_json(message)
+            except ValidationError:
+                return
+            if parsed.type == "challenge" and parsed.challenge is not None:
+                if not challenge_received.done():
+                    challenge_received.set_result(parsed.challenge)
+            elif parsed.type == "granted" and not granted_received.done():
+                granted_received.set_result(None)
+
+        try:
+            challenge = await asyncio.wait_for(challenge_received, timeout=_TRUST_TIMEOUT)
+        except TimeoutError:
+            return
+
+        signed = trust_signed_bytes(challenge, fp_host, fp_controller)
+        response = TrustMessage(
+            type="response",
+            public_key=self._identity.public_key_hex(),
+            signature=self._identity.sign(signed),
+        )
+        try:
+            self._trust_channel.send(response.model_dump_json())
+        except InvalidStateError:
+            return
+
+        try:
+            await asyncio.wait_for(granted_received, timeout=_TRUST_TIMEOUT)
+        except TimeoutError:
+            return
+
+        logger.info("Trusted-device verification succeeded.")
+        self._mark_verified()
 
     async def get_rtt(self) -> float | None:
         """Round-trip time to the host, in seconds, or None if unmeasurable
@@ -305,7 +560,7 @@ class ControllerSession:
         checks below are what detect "we were stopped/replaced concurrently"
         and bail out quietly instead of touching now-stale state.
         """
-        signaling = SignalingClient(self.server, self.device_id, self._public_key_fingerprint)
+        signaling = SignalingClient(self.server, self.device_id, self._identity.fingerprint())
         self._signaling = signaling
         signaling.on_disconnect = self._on_signaling_disconnect
         try:
@@ -391,6 +646,14 @@ class ControllerSession:
         logger.info("Offer sent to %s, waiting for an answer ...", self.target_id)
 
     async def stop(self) -> None:
+        # Cancelled *before* pc.close() - see _trust_task's own comment for
+        # why (project plan, stage 8Б); _auth_task (stage 8Е) needs the same
+        # treatment now that it can wait on a human via on_password_required.
+        for task in (self._trust_task, self._auth_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         # start() may not have reached _setup_peer_connection() yet if
         # stop()/close() races a concurrent connection attempt still
         # awaiting the signaling handshake (project plan, stage 7.0 -

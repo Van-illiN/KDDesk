@@ -71,7 +71,22 @@ class ConnectionManager:
         logger.info("Registered device %s (%d online)", device_id, len(self._connections))
         return True
 
-    def unregister(self, device_id: str) -> None:
+    def unregister(self, device_id: str, websocket: WebSocket) -> None:
+        """Remove ``device_id``'s registration - but only if ``websocket`` is
+        still the one on record.
+
+        This guard matters when the same device reconnects (project plan,
+        stage 6A/8А): :meth:`register` replaces the old connection with the
+        new one, and the *old* connection's handler then runs its own
+        ``finally: unregister(...)`` on its way out. Without the identity
+        check that late unregister would wipe out the *new* connection's
+        registration (last-writer-wins, backwards) - the device would look
+        offline to everyone even though it's connected and thinks it's
+        registered. Popping only when the stored socket is this exact one
+        makes a stale teardown a no-op.
+        """
+        if self._connections.get(device_id) is not websocket:
+            return
         self._connections.pop(device_id, None)
         self._fingerprints.pop(device_id, None)
         logger.info("Unregistered device %s (%d online)", device_id, len(self._connections))

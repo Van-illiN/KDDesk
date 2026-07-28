@@ -25,6 +25,14 @@ from pathlib import Path
 _CLIENT_DIR = Path(SPECPATH).resolve()
 _SHARED_DIR = (_CLIENT_DIR / ".." / "shared").resolve()
 
+# Project plan, stage 8Г: no icon has been designed yet (see client/assets/
+# README.md) - both the .exe's own icon below and this datas= entry (so
+# app/gui/tray.py's app_resource_path() lookup can find the same file at
+# runtime, dev tree or frozen alike) degrade gracefully to "no icon" if the
+# file simply isn't there yet, no code/config changes needed once it is.
+_ICON_PATH = _CLIENT_DIR / "assets" / "kddesk.ico"
+_icon_datas = [(str(_ICON_PATH), "assets")] if _ICON_PATH.exists() else []
+
 # shared/protocol.py is a *bare* top-level module (not a package), pulled in
 # as an editable path dependency (see client/pyproject.toml's
 # [tool.uv.sources]) - uv wires it in via a .pth file that just appends
@@ -35,6 +43,13 @@ _SHARED_DIR = (_CLIENT_DIR / ".." / "shared").resolve()
 # the build even if some import site isn't reachable by static analysis.
 hiddenimports = [
     "protocol",
+    # shared/update_manifest.py, same bare top-level arrangement. Nothing in
+    # app/ imports it yet - app/updater.py, which will, arrives in stage
+    # 8Д.1. Listed now because a hiddenimport that gets remembered at the
+    # same time as the module is written is a hiddenimport that doesn't get
+    # forgotten, and the failure mode otherwise is an .exe that builds fine
+    # and can't check for updates.
+    "update_manifest",
     # aiortc and its dependencies don't all ship their own PyInstaller hook
     # (unlike av/cryptography, which pyinstaller-hooks-contrib already
     # covers automatically - see the build report for what was actually
@@ -57,23 +72,24 @@ a = Analysis(
     ["app/gui/__main__.py"],
     pathex=[str(_CLIENT_DIR), str(_SHARED_DIR)],
     binaries=[],
-    datas=[],
+    datas=_icon_datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
         # PySide6 ships many Qt modules this app never imports (only
-        # QtCore/QtGui/QtWidgets are used anywhere in app/gui/) - excluding
-        # the rest keeps the build meaningfully smaller and avoids bundling
-        # e.g. QtWebEngine's Chromium payload for nothing.
+        # QtCore/QtGui/QtWidgets, and QtNetwork as of project plan, stage
+        # 8Е - QLocalServer/QLocalSocket, app/gui/single_instance_ipc.py -
+        # are used anywhere in app/gui/) - excluding the rest keeps the
+        # build meaningfully smaller and avoids bundling e.g. QtWebEngine's
+        # Chromium payload for nothing.
         "PySide6.QtWebEngine",
         "PySide6.QtWebEngineCore",
         "PySide6.QtWebEngineWidgets",
         "PySide6.QtQml",
         "PySide6.QtQuick",
         "PySide6.QtQuick3D",
-        "PySide6.QtNetwork",
         "PySide6.QtMultimedia",
         "PySide6.QtMultimediaWidgets",
         "PySide6.QtPdf",
@@ -93,6 +109,20 @@ a = Analysis(
         "PySide6.Qt3DLogic",
         "PySide6.Qt3DAnimation",
         "PySide6.Qt3DExtras",
+        # pydantic/mypy.py (an optional mypy-plugin file pydantic ships)
+        # does `import mypy` at module scope - PyInstaller's static
+        # analysis follows that transitively since the app imports
+        # pydantic for BaseModel, even though nothing at runtime ever
+        # imports pydantic.mypy. mypy/mypyc is a ~900K dev-only dependency
+        # that has no business in the frozen build; pytest/ruff are
+        # excluded too on the same principle, though as of this build
+        # neither actually gets pulled in (nothing imports them
+        # transitively) - kept here so they can't silently sneak back in.
+        "mypy",
+        "mypyc",
+        "pytest",
+        "_pytest",
+        "ruff",
     ],
     noarchive=False,
 )
@@ -109,7 +139,7 @@ exe = EXE(
     # writes to a rotating file - a windowed .exe has no terminal a tester
     # could read logs from otherwise.
     console=False,
-    icon=None,  # TODO(ux): no icon designed yet, uses PyInstaller's default
+    icon=str(_ICON_PATH) if _ICON_PATH.exists() else None,
 )
 
 coll = COLLECT(

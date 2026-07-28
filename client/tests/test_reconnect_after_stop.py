@@ -15,9 +15,13 @@ Run it explicitly with:
 """
 
 import asyncio
+from pathlib import Path
 
 import pytest
+from conftest import make_identity
 
+from app.identity import DeviceIdentity
+from app.trust import TrustStore
 from app.webrtc.controller_session import ControllerSession
 from app.webrtc.host_session import HostSession
 from app.webrtc.reconnecting_controller import ReconnectingController
@@ -31,9 +35,9 @@ _PASSWORD = "reconnect-test-password"
 
 
 async def _connect_and_wait_for_verified(
-    url: str, controller_device_id: str, target_id: str
+    url: str, controller_identity: DeviceIdentity, target_id: str
 ) -> ControllerSession:
-    controller = ControllerSession(url, controller_device_id, target_id, _PASSWORD)
+    controller = ControllerSession(url, controller_identity, target_id, _PASSWORD)
     verified: asyncio.Future[None] = asyncio.get_event_loop().create_future()
 
     def on_status_change(status: str, message: str) -> None:
@@ -50,8 +54,10 @@ async def _connect_and_wait_for_verified(
     return controller
 
 
-async def _run_reconnect_scenario(url: str) -> None:
-    host = HostSession(url, "reconnect-test-host", _PASSWORD)
+async def _run_reconnect_scenario(url: str, tmp_path: Path) -> None:
+    host = HostSession(
+        url, make_identity("reconnect-test-host"), TrustStore(tmp_path / "host"), _PASSWORD
+    )
     host.require_confirmation = False  # no GUI here to answer the popup
     host_statuses: list[tuple[str, str | None]] = []
     # Host and controller each run their own independent _run_auth() task -
@@ -75,7 +81,9 @@ async def _run_reconnect_scenario(url: str) -> None:
     async def connect_and_confirm_host(controller_device_id: str) -> ControllerSession:
         host_future: asyncio.Future[None] = asyncio.get_event_loop().create_future()
         host_connected[controller_device_id] = host_future
-        controller = await _connect_and_wait_for_verified(url, controller_device_id, host.device_id)
+        controller = await _connect_and_wait_for_verified(
+            url, make_identity(controller_device_id), host.device_id
+        )
         await asyncio.wait_for(host_future, timeout=_CONNECT_TIMEOUT)
         return controller
 
@@ -102,21 +110,27 @@ async def _run_reconnect_scenario(url: str) -> None:
         await host.shutdown()
 
 
-def test_second_connection_after_stop_session_reaches_verified(signaling_server_url: str) -> None:
-    asyncio.run(_run_reconnect_scenario(signaling_server_url))
+def test_second_connection_after_stop_session_reaches_verified(
+    signaling_server_url: str, tmp_path: Path
+) -> None:
+    asyncio.run(_run_reconnect_scenario(signaling_server_url, tmp_path))
 
 
-async def _run_stop_notifies_controller_scenario(url: str) -> None:
+async def _run_stop_notifies_controller_scenario(url: str, tmp_path: Path) -> None:
     """Bugfix regression test: a deliberate "Остановить" on the host must
     NOT look like a dropped connection to ReconnectingController (it used
     to look like nothing at all - see the bugfix report - but the fix is
     exercised the same way either bug would have manifested: reconnect
     attempts that shouldn't happen)."""
-    host = HostSession(url, "stopnotify-test-host", _PASSWORD)
+    host = HostSession(
+        url, make_identity("stopnotify-test-host"), TrustStore(tmp_path / "host"), _PASSWORD
+    )
     host.require_confirmation = False
     await host.start()
 
-    wrapper = ReconnectingController(url, "stopnotify-test-ctrl", host.device_id, _PASSWORD)
+    wrapper = ReconnectingController(
+        url, make_identity("stopnotify-test-ctrl"), host.device_id, _PASSWORD
+    )
     statuses: list[tuple[str, str]] = []
     connected: asyncio.Future[None] = asyncio.get_event_loop().create_future()
 
@@ -145,12 +159,14 @@ async def _run_stop_notifies_controller_scenario(url: str) -> None:
 
     # Same device_id as the wrapper used - must be able to connect again
     # without anything left over from the previous attempt getting in the way.
-    retry = await _connect_and_wait_for_verified(url, "stopnotify-test-ctrl", host.device_id)
+    retry = await _connect_and_wait_for_verified(
+        url, make_identity("stopnotify-test-ctrl"), host.device_id
+    )
     await retry.stop()
     await host.shutdown()
 
 
 def test_stop_session_notifies_controller_and_permits_same_id_reconnect(
-    signaling_server_url: str,
+    signaling_server_url: str, tmp_path: Path
 ) -> None:
-    asyncio.run(_run_stop_notifies_controller_scenario(signaling_server_url))
+    asyncio.run(_run_stop_notifies_controller_scenario(signaling_server_url, tmp_path))

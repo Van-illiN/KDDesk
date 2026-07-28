@@ -9,7 +9,13 @@ scenario is run via a plain ``asyncio.run()`` wrapper instead.
 import asyncio
 from unittest.mock import AsyncMock
 
+from protocol import MessageType, SignalingMessage
+
 from app.connection_manager import ConnectionManager
+
+
+def _dummy_message() -> SignalingMessage:
+    return SignalingMessage(type=MessageType.OFFER, sender_id="server", target_id="device-1")
 
 
 def test_first_registration_always_succeeds() -> None:
@@ -100,10 +106,34 @@ def test_unregister_forgets_the_fingerprint_too() -> None:
         manager = ConnectionManager()
         ws = AsyncMock()
         await manager.register("device-1", ws, "fingerprint-a")
-        manager.unregister("device-1")
+        manager.unregister("device-1", ws)
 
         # A different fingerprint must now succeed - nothing "remembered" after unregister.
         new_ws = AsyncMock()
         assert await manager.register("device-1", new_ws, "fingerprint-b") is True
+
+    asyncio.run(scenario())
+
+
+def test_stale_unregister_does_not_evict_the_replacing_connection() -> None:
+    """Project plan, stage 8Б followup: when a device reconnects, register()
+    replaces the old socket, then the *old* connection's handler runs its own
+    unregister() on its way out. That late call must not wipe out the new
+    registration (last-writer-wins, backwards) - it's keyed on device_id but
+    belongs to a socket that's no longer current."""
+
+    async def scenario() -> None:
+        manager = ConnectionManager()
+        old_ws = AsyncMock()
+        new_ws = AsyncMock()
+        await manager.register("device-1", old_ws, "fingerprint-a")
+        await manager.register("device-1", new_ws, "fingerprint-a")  # replaces old_ws
+
+        manager.unregister("device-1", old_ws)  # old connection's late teardown
+
+        # The replacing connection must still be online and reachable.
+        assert manager.is_online("device-1")
+        assert await manager.send_to("device-1", _dummy_message()) is True
+        new_ws.send_text.assert_awaited_once()
 
     asyncio.run(scenario())

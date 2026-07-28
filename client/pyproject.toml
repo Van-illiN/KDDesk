@@ -1,6 +1,6 @@
 [project]
 name = "remotedesk-client"
-version = "0.1.0"
+version = "1.3.0"
 description = "RemoteDesk client (screen capture + WebRTC)"
 requires-python = ">=3.11"
 dependencies = [
@@ -11,6 +11,11 @@ dependencies = [
     "mss>=9.0",
     "websockets>=12.0",
     "remotedesk-shared",
+    # Used directly by app/identity.py (Ed25519), app/webrtc/verification.py
+    # (scrypt) and shared/update_manifest.py. It has always arrived
+    # transitively through aiortc; declared explicitly since stage 8Д so an
+    # aiortc release that drops it can't silently break signing/identity.
+    "cryptography>=42",
     "PySide6>=6.6",
     "pynput>=1.7",
 ]
@@ -36,6 +41,10 @@ markers = [
     "integration: spawns a real signaling-server process and drives full WebRTC negotiation - slow, environment-dependent, excluded from the default run (see addopts)",
 ]
 addopts = "-m 'not integration'"
+# release_tools.py sits at the client/ root rather than inside app/ (it is
+# developer tooling, not shipped in the .exe), so it isn't importable via
+# the editable install the way `app` is - tests need client/ on sys.path.
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100

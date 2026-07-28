@@ -182,4 +182,9 @@ async def websocket_endpoint(websocket: WebSocket, device_id: str) -> None:
         # handler can't reach, instead of leaking a full traceback.
         logger.warning("Device %s disconnected (connection error): %s", device_id, exc)
     finally:
-        manager.unregister(device_id)
+        # Pass the socket so a *replaced* connection's late teardown can't
+        # unregister the connection that replaced it (see unregister's
+        # docstring). Skipped entirely on the rejected-registration path
+        # above (that returns before entering this try) - this device_id's
+        # existing registration belongs to a different socket there.
+        manager.unregister(device_id, websocket)

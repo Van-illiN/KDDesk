@@ -5,23 +5,35 @@ Registers with the signaling server under a device_id and waits for a
 controller to connect. If --allow-control is set, also accepts mouse/
 keyboard input from the controller and replays it locally (see app/input/).
 
---password is required (project plan, stage 5) - it's never sent over the
-network, only used to derive an HMAC that proves both sides agree on it
-(see app/webrtc/verification.py). Unlike the GUI, this console entry point
-has no way to show a non-blocking confirmation popup (input() would block
-the event loop), so it always accepts offers as soon as the password check
-passes - there is no manual "allow this connection?" step here.
+--password is optional (project plan, stage 8Ж) - if omitted, a random one
+is generated and printed at startup (recommended: this is exactly what the
+GUI does too, see app/session_password.py). Passing one explicitly is a
+debug/testing convenience only (a warning is logged when you do). Either
+way it's never sent over the network, only used to derive an HMAC that
+proves both sides agree on it (see app/webrtc/verification.py). Unlike the
+GUI, this console entry point has no way to show a non-blocking
+confirmation popup (input() would block the event loop), so it always
+accepts password-verified offers as soon as the check passes - there is no
+manual "allow this connection?" step here.
+Trusted-device auto-connect (project plan, stage 8Б) works the same as in
+the GUI, since it's driven entirely by HostSession/TrustStore - there's
+just no "Подключения" screen here to grant trust in the first place, only
+to read: use the GUI once to promote a device, this console path benefits
+from that decision too (same on-disk TrustStore).
 
 Usage:
-    python -m app.host --server ws://127.0.0.1:8000 --password XXXX \\
+    python -m app.host --server ws://127.0.0.1:8000 [--password XXXX] \\
         [--device-id XXXXXX] [--allow-control]
 """
 
 import argparse
 import asyncio
+import dataclasses
 import logging
 
-from app.identity import load_or_create_identity
+from app.identity import DeviceIdentity, is_valid_device_id, load_or_create_identity
+from app.session_password import generate_session_password
+from app.trust import TrustStore
 from app.webrtc.host_session import HostSession
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -29,7 +41,7 @@ logger = logging.getLogger("host")
 
 
 def _on_status_change(status: str, detail: str | None) -> None:
-    if status == "connected":
+    if status in ("connected", "connected_trusted"):
         logger.info("Controller connected: %s", detail)
     else:
         logger.info("Waiting for a controller.")
@@ -37,12 +49,12 @@ def _on_status_change(status: str, detail: str | None) -> None:
 
 async def run_host(
     server: str,
-    device_id: str,
+    identity: DeviceIdentity,
+    trust_store: TrustStore,
     password: str,
     allow_control: bool,
-    public_key_fingerprint: str | None = None,
 ) -> None:
-    session = HostSession(server, device_id, password, public_key_fingerprint)
+    session = HostSession(server, identity, trust_store, password, session_password=password)
     session.allow_control = allow_control
     # No UI here to show the confirmation popup - see the module docstring
     # for why the console path always accepts (password-gated) connections.
@@ -51,7 +63,7 @@ async def run_host(
 
     await session.start()
     print(
-        f"Твой ID: {device_id}  (дай его тому, кто хочет посмотреть на твой экран)",
+        f"Твой ID: {identity.device_id}  (дай его тому, кто хочет посмотреть на твой экран)",
         flush=True,
     )
     if not allow_control:
@@ -68,7 +80,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="KDDesk host (screen sharer)")
     parser.add_argument("--server", default="ws://127.0.0.1:8000", help="Signaling server URL")
     parser.add_argument(
-        "--device-id", default=None, help="Device ID to register as (default: auto-generated)"
+        "--device-id",
+        default=None,
+        help="Device ID to register as (default: this machine's persisted ID)",
     )
     parser.add_argument(
         "--allow-control",
@@ -78,9 +92,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--password",
-        required=True,
-        help="Access password - never sent over the network, only used to verify the "
-        "connection (see app/webrtc/verification.py)",
+        required=False,
+        default=None,
+        help="Access password - if omitted (recommended), a random one is generated "
+        "and printed at startup. Passing this explicitly is a debug/testing "
+        "convenience only (never sent over the network either way - see "
+        "app/webrtc/verification.py)",
     )
     args = parser.parse_args()
     # Same persistent identity as the GUI (project plan, stage 8А) - the
@@ -88,13 +105,29 @@ def main() -> None:
     # --device-id still overrides the ID for testing; the keypair
     # underneath is the same persisted one either way.
     identity = load_or_create_identity()
-    device_id = args.device_id or identity.device_id
+    if args.device_id is not None:
+        if not is_valid_device_id(args.device_id):
+            parser.error("--device-id must be exactly 9 digits with no leading zero")
+        identity = dataclasses.replace(identity, device_id=args.device_id)
+    trust_store = TrustStore()
+
+    # Project plan, stage 8Ж: generated once here, before run_host() even
+    # starts - same "once per process" rule as the GUI (see
+    # app/gui/__main__.py's own generation call).
+    if args.password is not None:
+        logger.warning(
+            "Using an explicitly provided --password - a debug/testing "
+            "convenience only; a normal run should omit this flag and let "
+            "one be generated."
+        )
+        session_password = args.password
+    else:
+        session_password = generate_session_password()
+        print(f"Сгенерированный пароль для подключения: {session_password}", flush=True)
 
     try:
         asyncio.run(
-            run_host(
-                args.server, device_id, args.password, args.allow_control, identity.fingerprint()
-            )
+            run_host(args.server, identity, trust_store, session_password, args.allow_control)
         )
     except KeyboardInterrupt:
         logger.info("Stopped by user.")

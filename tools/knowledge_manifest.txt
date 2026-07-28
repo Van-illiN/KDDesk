@@ -10,12 +10,18 @@
 
 # --- client/app: консольные точки входа + логирование ---
 client/app/__init__.py
+client/app/autostart.py
 client/app/config.py
 client/app/host.py
 client/app/controller.py
 client/app/identity.py
 client/app/logging_config.py
 client/app/paths.py
+client/app/session_password.py
+client/app/single_instance.py
+client/app/thumbnails.py
+client/app/trust.py
+client/app/version.py
 
 # --- client/app/capture: захват экрана ---
 client/app/capture/__init__.py
@@ -31,9 +37,17 @@ client/app/gui/__main__.py
 client/app/gui/async_bridge.py
 client/app/gui/confirm_dialog.py
 client/app/gui/connect_screen.py
+client/app/gui/connection_tile.py
+client/app/gui/connections_screen.py
+client/app/gui/delete_confirm_dialog.py
+client/app/gui/flow_layout.py
 client/app/gui/host_screen.py
 client/app/gui/main_window.py
+client/app/gui/password_dialog.py
+client/app/gui/single_instance_ipc.py
 client/app/gui/start_screen.py
+client/app/gui/tray.py
+client/app/gui/trusted_connection_banner.py
 client/app/gui/viewer_window.py
 
 # --- client/app/input: инжект мыши/клавиатуры ---
@@ -51,6 +65,7 @@ client/app/webrtc/controller_session.py
 client/app/webrtc/host_session.py
 client/app/webrtc/ice_config.py
 client/app/webrtc/input_channel.py
+client/app/webrtc/password_lockout.py
 client/app/webrtc/reconnecting_controller.py
 client/app/webrtc/signaling.py
 client/app/webrtc/track.py
@@ -59,15 +74,27 @@ client/app/webrtc/verification.py
 # --- client/tests ---
 client/tests/conftest.py
 client/tests/test_async_bridge.py
+client/tests/test_autostart.py
 client/tests/test_concurrent_connect_stop.py
 client/tests/test_config.py
+client/tests/test_connections_screen.py
 client/tests/test_dispatch_input_event.py
 client/tests/test_duplicate_device_id.py
 client/tests/test_identity.py
 client/tests/test_input_event_serialization.py
 client/tests/test_keyboard_hook.py
+client/tests/test_password_dialog.py
+client/tests/test_password_flow.py
+client/tests/test_password_lockout.py
 client/tests/test_reconnect_after_stop.py
+client/tests/test_reconnecting_controller_auth_failed.py
+client/tests/test_session_password.py
+client/tests/test_thumbnails.py
+client/tests/test_trust.py
+client/tests/test_trusted_device_reconnect.py
+client/tests/test_trusted_reconnect_no_password.py
 client/tests/test_verification.py
+client/tests/test_version.py
 
 # --- signaling-server/app ---
 signaling-server/app/__init__.py
@@ -85,18 +112,47 @@ signaling-server/tests/test_turn_credentials.py
 
 # --- shared ---
 shared/protocol.py
+shared/update_manifest.py
 
 # --- документация и план ---
 CLAUDE.md
 README.md
 PROJECT_PLAN.md
+PROJECT_HISTORY.md
+CHANGELOG.md
 
-# --- упаковка в .exe ---
+# --- упаковка в .exe и инсталлятор (этап 8Г) ---
 client/kddesk.spec
 client/build.ps1
 client/check_build.py
+client/installer.iss
+client/assets/README.md
+
+# --- релизная обвязка автообновления (этап 8Д.2) ---
+client/release_tools.py
+client/release.ps1
+client/bump-version.ps1
+client/gen_release_key.py
+client/app/update_keys.py
+client/tests/test_release_tools.py
+client/tests/test_update_keys.py
+
+# --- клиентская часть автообновления (этап 8Д.1) ---
+client/app/updater.py
+client/app/gui/update_banner.py
+client/app/gui/update_confirm_dialog.py
+client/tests/test_updater.py
+client/tests/test_update_banner.py
+
+# --- конфиги модулей (зависимости, ruff/mypy/pytest) ---
+# Добавлены в этапе 8Д.2: cryptography объявлена явно, у pytest появился
+# pythonpath, у shared - extra "signing". Расхождение конфига с кодом
+# ловится только чтением самого конфига.
+client/pyproject.toml
+shared/pyproject.toml
 
 # --- deploy-заготовки (этап 7.0) ---
 deploy/turnserver.conf.example
 deploy/kddesk-signaling.service.example
 deploy/DEPLOY.md
+deploy-signaling.ps1

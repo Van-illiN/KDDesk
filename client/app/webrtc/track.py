@@ -10,9 +10,10 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 from aiortc import VideoStreamTrack
+from aiortc.mediastreams import MediaStreamError
 from av import VideoFrame
 
-from app.capture.base import ScreenCaptureBackend
+from app.capture.base import CaptureClosedError, ScreenCaptureBackend
 from app.capture.factory import create_capture_backend
 
 logger = logging.getLogger(__name__)
@@ -74,9 +75,19 @@ class ScreenShareTrack(VideoStreamTrack):
         self._recent_intervals: deque[float] = deque(maxlen=_SAMPLE_WINDOW)
         self._downscaled = False
         self._last_switch_at = 0.0
+        self._stopped = False
         self.verified = False
 
     async def recv(self) -> VideoFrame:
+        # aiortc's RTCRtpSender pulls frames in a loop and only stops once
+        # recv() raises MediaStreamError - it can (and does) call recv() again
+        # after stop() closed the backend, since it doesn't inspect readyState
+        # itself. Ending cleanly here is the contract: neither hang on a
+        # closed backend nor let a CaptureClosedError escape as a raw
+        # traceback (see ScreenShareTrack.stop / ScreenCaptureBackend).
+        if self._stopped or self._backend.closed:
+            raise MediaStreamError
+
         pts, time_base = await self.next_timestamp()
 
         if not self.verified:
@@ -91,7 +102,12 @@ class ScreenShareTrack(VideoStreamTrack):
             loop = asyncio.get_event_loop()
             # Screen capture is a blocking, synchronous call: run it in the
             # default executor so it never blocks aiortc's event loop.
-            frame_bgr = await loop.run_in_executor(None, self._backend.get_frame)
+            try:
+                frame_bgr = await loop.run_in_executor(None, self._backend.get_frame)
+            except CaptureClosedError as exc:
+                # stop() closed the backend while this grab was in flight -
+                # end the track rather than surfacing the race as an error.
+                raise MediaStreamError from exc
             if self._downscaled:
                 frame_bgr = _downscale(frame_bgr, _DOWNSCALED_MAX_WIDTH)
             frame_rgb = cast("npt.NDArray[np.uint8]", cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
@@ -128,5 +144,6 @@ class ScreenShareTrack(VideoStreamTrack):
             )
 
     def stop(self) -> None:
+        self._stopped = True
         super().stop()
         self._backend.close()

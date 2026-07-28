@@ -15,9 +15,12 @@ Run it explicitly with:
 """
 
 import asyncio
+from pathlib import Path
 
 import pytest
+from conftest import make_identity
 
+from app.trust import TrustStore
 from app.webrtc.controller_session import ControllerSession
 from app.webrtc.host_session import HostSession
 
@@ -27,12 +30,12 @@ _CONNECT_TIMEOUT = 30.0
 _PASSWORD = "race-test-password"
 
 
-async def _run_stop_during_start_scenario(url: str) -> None:
-    host = HostSession(url, "race-test-host", _PASSWORD)
+async def _run_stop_during_start_scenario(url: str, tmp_path: Path) -> None:
+    host = HostSession(url, make_identity("race-test-host"), TrustStore(tmp_path), _PASSWORD)
     host.require_confirmation = False  # no GUI here to answer the popup
     await host.start()
 
-    session = ControllerSession(url, "race-test-ctrl", host.device_id, _PASSWORD)
+    session = ControllerSession(url, make_identity("race-test-ctrl"), host.device_id, _PASSWORD)
     task = asyncio.create_task(session.start())
     # A single sleep(0) deterministically yields control exactly once -
     # enough for start() to run its synchronous prefix and suspend on its
@@ -51,5 +54,5 @@ async def _run_stop_during_start_scenario(url: str) -> None:
     await host.shutdown()
 
 
-def test_stop_during_start_does_not_raise(signaling_server_url: str) -> None:
-    asyncio.run(_run_stop_during_start_scenario(signaling_server_url))
+def test_stop_during_start_does_not_raise(signaling_server_url: str, tmp_path: Path) -> None:
+    asyncio.run(_run_stop_during_start_scenario(signaling_server_url, tmp_path))

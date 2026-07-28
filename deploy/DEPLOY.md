@@ -100,6 +100,73 @@ http://127.0.0.1:8000;` в конфиге сайта + `certbot --nginx`), но 
 `TODO(этап 7)`: реальный выпуск сертификата и проверка `wss://` с
 настоящим доменом — не проверено, домена/сервера ещё нет.
 
+## 6А. Каталог раздачи обновлений `/download/` (этап 8Д)
+
+Приложение раз в 30 минут читает
+`https://kddesk.su/download/version.json` и по нему решает, предлагать ли
+обновление. Раздаёт этот каталог тот же Caddy, что и сигналинг.
+
+**Разовые шаги на сервере:**
+
+```bash
+mkdir -p /var/www/kddesk/download
+chown -R caddy:caddy /var/www/kddesk
+chmod 755 /var/www/kddesk /var/www/kddesk/download
+```
+
+**Конфиг Caddy** (правится руками; `release.ps1` в него не лезет):
+
+```caddyfile
+kddesk.su {
+    handle /download/* {
+        root * /var/www/kddesk
+        file_server
+        # Манифест опрашивается каждые 30 минут - он не должен залипать
+        # в кэше промежуточных прокси. Установщики, наоборот, неизменяемы.
+        header /download/version.json Cache-Control "no-cache"
+        header /download/*.exe Cache-Control "public, max-age=31536000, immutable"
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8000
+    }
+}
+```
+
+`handle`-блоки взаимоисключающие: под `/download/*` попадают только файлы,
+всё остальное — включая `/ws/{device_id}` и `/health` — по-прежнему уходит
+в сигнальный сервер. `root * /var/www/kddesk` (а не `.../download`) —
+потому что Caddy не срезает префикс пути, файл ищется как
+`/var/www/kddesk` + `/download/version.json`.
+
+Применить и проверить:
+
+```bash
+systemctl reload caddy
+curl -i https://kddesk.su/download/version.json     # 404, пока не было релиза
+curl -i https://kddesk.su/health                    # {"status":"ok"} — не сломали сигналинг
+```
+
+После первой выкладки (`client\release.ps1`) в каталоге появятся
+`version.json`, `releases.json`, `index.html`, `README.txt` и
+`KDDesk-Setup-<версия>.exe`. Файлы лежат **плоско**, без вложенных папок:
+URL установщика должен оставаться стабильным навсегда, а группировка по
+мажорам/минорам существует только визуально, внутри `index.html`.
+
+**Приватный ключ подписи релизов на сервер не попадает никогда** — он
+живёт только на машине разработчика (`%USERPROFILE%\.kddesk\release_key.pem`).
+Ровно поэтому подпись имеет смысл: взлом VPS даёт злоумышленнику и `.exe`,
+и его SHA256, но подписать поддельный манифест ему нечем.
+
+Выполнено 2026-07-28 на живом сервере: Caddy 2.6.2,
+`/var/www/kddesk/download` создан с владельцем `caddy:caddy` и правами 755,
+конфиг применён через `systemctl reload` (не `restart` — открытые
+WebSocket-сессии не рвутся), `/health` продолжает отвечать 200 через тот же
+блок. Подтверждено `curl`-ом: `/download/version.json` → 404 с заголовком
+`cache-control: no-cache` (правило `header` реально срабатывает), тестовый
+файл в каталоге → 200 **без** заголовка `server: uvicorn` (в отличие от
+`/health`, где он есть) — маршрутизация `handle`-блоков разошлась верно,
+статику отдаёт Caddy, сигнальный сервер её не видит.
+
 ## 7. Разворачивание coturn
 
 1. Скопировать `deploy/turnserver.conf.example` → `/etc/turnserver.conf`,

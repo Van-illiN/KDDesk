@@ -7,7 +7,7 @@ and hands off to MainWindow once video starts flowing.
 
 import logging
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from app.gui.async_bridge import AsyncBridge
@@ -43,10 +43,23 @@ class ConnectScreen(QWidget):
     back_requested = Signal()
     track_received = Signal(object, object)  # ControllerSession, MediaStreamTrack
     session_started = Signal(object)  # ReconnectingController
+    # Project plan, stage 8Е: lets MainWindow know when the underlying
+    # session reaches a terminal status, so it can close a still-open
+    # password dialog/stale viewer window - see
+    # MainWindow._on_connect_session_status_change. Separate from the
+    # private _status_changed below (that one just updates this screen's
+    # own label); this one is public and forwarded unconditionally.
+    session_status_changed = Signal(str, str)
 
     _status_changed = Signal(str, str)
 
-    def __init__(self, bridge: AsyncBridge, server: str, identity: DeviceIdentity) -> None:
+    def __init__(
+        self,
+        bridge: AsyncBridge,
+        server: str,
+        identity: DeviceIdentity,
+        initial_target_id: str | None = None,
+    ) -> None:
         super().__init__()
         self._bridge = bridge
         self._server = server
@@ -88,6 +101,17 @@ class ConnectScreen(QWidget):
 
         self._status_changed.connect(self._on_status_change)
 
+        if initial_target_id is not None:
+            # Double-clicked a tile on the "Подключения" screen (project
+            # plan, stage 8Е.3) - pre-fill and connect right away, no
+            # password needed up front either way (stage 8Е.2 already made
+            # it optional; the host asks interactively if it needs one).
+            # Deferred via singleShot(0, ...) rather than calling directly
+            # here - safer than reaching into a not-yet-fully-constructed
+            # screen's own click handler from inside its own __init__.
+            self._target_id_input.setText(initial_target_id)
+            QTimer.singleShot(0, self._on_connect_clicked)
+
     def _set_connect_controls_enabled(self, enabled: bool) -> None:
         self._connect_button.setEnabled(enabled)
         self._target_id_input.setEnabled(enabled)
@@ -97,9 +121,10 @@ class ConnectScreen(QWidget):
 
     def _on_status_change(self, status: str, message: str) -> None:
         self._status_label.setText(message)
-        if status == "failed":
+        if status in ("failed", "cancelled"):
             self._connecting = False
             self._set_connect_controls_enabled(True)
+        self.session_status_changed.emit(status, message)
 
     def _on_connect_clicked(self) -> None:
         if self._connecting:
@@ -107,19 +132,21 @@ class ConnectScreen(QWidget):
         # Device IDs are shown grouped in 3s on the host's screen (project
         # plan, stage 8А) - accept the ID typed either way, spaces or not.
         target_id = "".join(self._target_id_input.text().split())
-        password = self._password_input.text()
+        # Optional as of project plan, stage 8Е: a trusted device never
+        # needs one at all, and a stranger is now asked interactively only
+        # if/when the host actually requires it (see
+        # ControllerSession.on_password_required) - an empty field is no
+        # longer an error, just "nothing to try first".
+        password = self._password_input.text() or None
         if not target_id:
             self._status_label.setText("Введи ID хоста.")
-            return
-        if not password:
-            self._status_label.setText("Введи пароль.")
             return
         self._connecting = True
         self._set_connect_controls_enabled(False)
         self._status_label.setText("Подключение...")
         self._bridge.submit(self._connect(target_id, password))
 
-    async def _connect(self, target_id: str, password: str) -> None:
+    async def _connect(self, target_id: str, password: str | None) -> None:
         if self._session is not None:
             # Bugfix (stage 6A): a previous failed/ended attempt's wrapper
             # was left alive here before this fix - starting the new attempt
@@ -132,13 +159,7 @@ class ConnectScreen(QWidget):
             await self._session.close()
             self._session = None
 
-        wrapper = ReconnectingController(
-            self._server,
-            self._identity.device_id,
-            target_id,
-            password,
-            self._identity.fingerprint(),
-        )
+        wrapper = ReconnectingController(self._server, self._identity, target_id, password)
         # Plain attribute, not a Qt signal: never touches a widget, and a
         # single reference assignment is atomic under the GIL - a GUI-thread
         # read (_go_back) racing this write can only ever see the old or the

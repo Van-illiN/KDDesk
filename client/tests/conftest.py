@@ -10,6 +10,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from app.identity import DeviceIdentity
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SIGNALING_SERVER_DIR = _REPO_ROOT / "signaling-server"
@@ -43,16 +46,36 @@ def _wait_until_ready(port: int, timeout: float) -> None:
 
 
 @pytest.fixture
-def signaling_server_url() -> Iterator[str]:
+def signaling_server_url(tmp_path: Path) -> Iterator[str]:
     if not _UVICORN_EXE.exists():
         pytest.skip(f"signaling-server venv not synced ({_UVICORN_EXE} missing) - run uv sync")
 
     port = _free_port()
+    # Capture the server's logs to a file instead of discarding them
+    # (project plan, stage 8Б followup): when an integration test fails, what
+    # the *server* saw ("Replacing existing connection ...", "Unregistered
+    # device ...", "WebSocket keepalive check failed", tracebacks) is often
+    # the missing half of the picture, and DEVNULL threw it away. Running at
+    # --log-level=debug also surfaces the raw WebSocket close frames.
+    # pytest hides a passing test's captured stdout, so the tail printed on
+    # teardown below only actually shows up when the test fails - no noise on
+    # green runs, full context on red ones.
+    log_path = tmp_path / "signaling-server.log"
+    log_file = log_path.open("w", encoding="utf-8")
     process = subprocess.Popen(
-        [str(_UVICORN_EXE), "app.main:app", "--host", "127.0.0.1", "--port", str(port)],
+        [
+            str(_UVICORN_EXE),
+            "app.main:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--log-level",
+            "debug",
+        ],
         cwd=_SIGNALING_SERVER_DIR,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
     )
     try:
         _wait_until_ready(port, _SERVER_STARTUP_TIMEOUT)
@@ -64,3 +87,20 @@ def signaling_server_url() -> Iterator[str]:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=10)
+        log_file.close()
+        tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-50:]
+        print(f"\n----- signaling server log ({log_path}) -----")
+        print("\n".join(tail))
+        print("----- end signaling server log -----")
+
+
+def make_identity(device_id: str) -> DeviceIdentity:
+    """Builds a throwaway ``DeviceIdentity`` for tests (project plan, stage
+    8Б) - a fresh Ed25519 key each time, not loaded from
+    ``load_or_create_identity()`` (which would touch the real per-user
+    ``%LOCALAPPDATA%``). Device IDs here are readable test labels like
+    "reconnect-test-host", not the real 9-digit format - fine, since
+    ``DeviceIdentity`` itself doesn't validate the format (only the
+    load-from-disk and env-var-override paths do, in
+    ``app/identity.py``/``app/config.py``)."""
+    return DeviceIdentity(device_id=device_id, private_key=Ed25519PrivateKey.generate())

@@ -15,7 +15,8 @@ from collections.abc import Callable
 
 from aiortc.mediastreams import MediaStreamTrack
 
-from app.webrtc.controller_session import ControllerSession
+from app.identity import DeviceIdentity
+from app.webrtc.controller_session import ControllerSession, PasswordCallback
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,13 @@ class ReconnectingController:
     bugfix) - the host pressing "Остановить" closes the pc too, which looks
     identical to a real drop unless the controller was told otherwise (see
     SessionEndMessage, shared/protocol.py) - reconnecting into a session the
-    host just ended on purpose would be pointless and confusing.
+    host just ended on purpose would be pointless and confusing. Same for
+    ``ControllerSession.auth_failed`` (project plan, stage 8Е) - a wrong-
+    password lockout or a failed trust check is a refusal, not a drop, and
+    won't resolve itself within a few seconds' backoff; without this guard,
+    a trusted device whose key changed (or that ran out of password
+    attempts) mid-reconnect would loop forever, retrying an outcome that
+    can't change on its own.
 
     ``on_track`` is called with the *current* ``ControllerSession`` and the
     track on every successful (re)connect - callers need the session to
@@ -60,19 +67,20 @@ class ReconnectingController:
     def __init__(
         self,
         server: str,
-        device_id: str,
+        identity: DeviceIdentity,
         target_id: str,
-        password: str,
-        public_key_fingerprint: str | None = None,
+        password: str | None,
     ) -> None:
         self._server = server
-        self._device_id = device_id
+        self._identity = identity
         self._target_id = target_id
         self._password = password
-        self._public_key_fingerprint = public_key_fingerprint
 
         self.on_status_change: StatusCallback | None = None
         self.on_track: Callable[[ControllerSession, MediaStreamTrack], None] | None = None
+        # Project plan, stage 8Е - forwarded to each ControllerSession
+        # _connect_once() builds, same as on_status_change/on_track.
+        self.on_password_required: PasswordCallback | None = None
 
         self._session: ControllerSession | None = None
         self._ever_connected = False
@@ -89,10 +97,9 @@ class ReconnectingController:
     async def _connect_once(self) -> None:
         session = ControllerSession(
             self._server,
-            self._device_id,
+            self._identity,
             self._target_id,
             self._password,
-            self._public_key_fingerprint,
         )
         self._session = session
 
@@ -107,6 +114,7 @@ class ReconnectingController:
                 and self._ever_connected
                 and not self._closing
                 and not session.host_ended_session
+                and not session.auth_failed
             )
             if should_reconnect:
                 asyncio.ensure_future(self._reconnect())
@@ -121,6 +129,7 @@ class ReconnectingController:
 
         session.on_status_change = on_status_change
         session.on_track = on_track
+        session.on_password_required = self.on_password_required
         await session.start()
 
     async def _reconnect(self) -> None:

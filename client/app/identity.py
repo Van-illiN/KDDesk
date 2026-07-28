@@ -21,7 +21,8 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
     NoEncryption,
@@ -73,6 +74,33 @@ class DeviceIdentity:
         """SHA-256 of the raw public key bytes, hex-encoded."""
         public_bytes = self.private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
         return hashlib.sha256(public_bytes).hexdigest()
+
+    def public_key_hex(self) -> str:
+        """Raw public key bytes, hex-encoded - sent over the wire (project
+        plan, stage 8Б) so the receiving side can verify a signature *and*
+        recompute :meth:`fingerprint` to check it against a remembered one.
+        A fingerprint alone (one-way hash) can't be used to verify a
+        signature - the actual key is needed for that."""
+        public_bytes = self.private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        return public_bytes.hex()
+
+    def sign(self, data: bytes) -> str:
+        """Hex-encoded Ed25519 signature over ``data``."""
+        return self.private_key.sign(data).hex()
+
+
+def verify_signature(public_key_hex: str, data: bytes, signature_hex: str) -> bool:
+    """Check a hex-encoded signature against a hex-encoded raw Ed25519
+    public key (project plan, stage 8Б). Verifying doesn't need a
+    :class:`DeviceIdentity` (no private key involved), hence a free
+    function rather than a method - the caller only ever has the *other*
+    side's public key, never a full identity for it."""
+    try:
+        public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex))
+        public_key.verify(bytes.fromhex(signature_hex), data)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
 
 
 def _quarantine(path: Path) -> None:

@@ -96,12 +96,24 @@ finally {
 # in place; no uv sync needed for it.
 
 Write-Step "2a. Udalyayu staruyu app/ na servere ($AppRemote)"
-Invoke-Checked 'ssh' @($SshTarget, "rm -rf '$AppRemote'") 'ne udalos udalit staruyu app/'
+# -o LogLevel=QUIET glushit 'Connection closed by remote host' - komanda
+# vypolnyaetsya, sessiya prosto zakryvaetsya rezko; soobshchenie pugaet zrya.
+Invoke-Checked 'ssh' @('-o', 'LogLevel=QUIET', $SshTarget, "rm -rf '$AppRemote'") 'ne udalos udalit staruyu app/'
 Write-Ok 'staraya app/ udalena'
 
+Write-Step "2b. Gotovlyu chistuyu kopiyu app/ (bez __pycache__)"
+# scp ne umeet isklyuchat vlozhennye papki, poetomu delaem vremennuyu
+# kopiyu bez __pycache__ i zalivaem imenno ee. Lokalnyy proekt ne tronut.
+$TmpApp = Join-Path $env:TEMP 'kddesk-deploy-app'
+if (Test-Path $TmpApp) { Remove-Item $TmpApp -Recurse -Force }
+Copy-Item $AppLocal $TmpApp -Recurse
+Get-ChildItem $TmpApp -Recurse -Directory -Filter '__pycache__' | Remove-Item -Recurse -Force
+Write-Ok 'chistaya kopiya gotova'
+
 Write-Step "2b. Zalivayu svezhuyu app/ -> $AppRemote"
-Invoke-Checked 'scp' @('-r', $AppLocal, "${SshTarget}:$RemoteRoot/signaling-server/") 'scp app/ ne udalsya'
-Write-Ok 'app/ zalita'
+Invoke-Checked 'scp' @('-r', $TmpApp, "${SshTarget}:$AppRemote") 'scp app/ ne udalsya'
+Remove-Item $TmpApp -Recurse -Force   # ubiraem vremennuyu kopiyu
+Write-Ok 'app/ zalita (tolko .py, bez .pyc)'
 
 Write-Step "2c. Zalivayu shared/protocol.py -> $ProtocolRemote"
 Invoke-Checked 'scp' @($ProtocolLocal, "${SshTarget}:$ProtocolRemote") 'scp protocol.py ne udalsya'

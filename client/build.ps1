@@ -24,6 +24,27 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
+# Project plan, stage 8Д.1: an empty TRUSTED_RELEASE_PUBLIC_KEYS means every
+# signed manifest fails verification and the built .exe can never auto-update
+# - checked here, at build time, not discovered later as "updates just don't
+# arrive" on installed machines. A hard failure (not a warning), same
+# severity as any other build-breaking check in this script.
+Write-Host "Checking app/update_keys.TRUSTED_RELEASE_PUBLIC_KEYS is not empty ..."
+$keyCount = (uv run python -c "from app.update_keys import TRUSTED_RELEASE_PUBLIC_KEYS; print(len(TRUSTED_RELEASE_PUBLIC_KEYS))").Trim()
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Could not import app.update_keys (exit code $LASTEXITCODE)"
+    exit $LASTEXITCODE
+}
+if ($keyCount -eq "0") {
+    Write-Error (
+        "app/update_keys.py: TRUSTED_RELEASE_PUBLIC_KEYS is empty - this build would never " +
+        "be able to verify a signed update manifest. Fill it in (see gen_release_key.py) " +
+        "before building."
+    )
+    exit 1
+}
+Write-Host "OK ($keyCount key(s))"
+
 Write-Host "Running PyInstaller ..."
 uv run pyinstaller kddesk.spec --noconfirm
 if ($LASTEXITCODE -ne 0) {
@@ -33,3 +54,55 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host "Build finished: dist\KDDesk\KDDesk.exe"
 Write-Host "Run 'uv run python check_build.py' for an automated smoke test."
+
+# --- Installer (project plan, stage 8Г) ---
+
+$version = (uv run python -c "from app.version import __version__; print(__version__)").Trim()
+Write-Host "Version: $version"
+
+$redistDir = "installer\redist"
+$redistPath = "$redistDir\VC_redist.x64.exe"
+if (-not (Test-Path $redistPath)) {
+    Write-Host "Downloading Visual C++ Redistributable (x64) ..."
+    New-Item -ItemType Directory -Force -Path $redistDir | Out-Null
+    try {
+        Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile $redistPath
+    } catch {
+        Write-Error (
+            "Failed to download the VC++ Redistributable. Download it yourself from " +
+            "https://aka.ms/vs/17/release/vc_redist.x64.exe and save it as $redistPath, " +
+            "then re-run this script."
+        )
+        exit 1
+    }
+}
+
+$iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+if (-not $iscc) {
+    $candidates = @(
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+        "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+    )
+    $found = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($found) {
+        $iscc = $found
+    }
+}
+if (-not $iscc) {
+    Write-Error (
+        "ISCC.exe (Inno Setup 6 command-line compiler) was not found. Install Inno Setup 6 " +
+        "from https://jrsoftware.org/isdl.php (one-time setup, not part of this repo) and " +
+        "re-run this script."
+    )
+    exit 1
+}
+
+Write-Host "Running Inno Setup ..."
+$env:KDDESK_VERSION = $version
+& $iscc installer.iss
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Inno Setup compilation failed (exit code $LASTEXITCODE)"
+    exit $LASTEXITCODE
+}
+
+Write-Host "Installer finished: dist\KDDesk-Setup-$version.exe"
