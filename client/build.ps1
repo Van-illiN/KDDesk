@@ -45,6 +45,20 @@ if ($keyCount -eq "0") {
 }
 Write-Host "OK ($keyCount key(s))"
 
+# Project plan, stage 8Д.3: PyInstaller can't overwrite dist\KDDesk\KDDesk.exe
+# while a running copy holds it open - it used to fail with a 30-line
+# PermissionError: WinError 5 traceback instead of a message that says what
+# to actually do about it.
+$exePath = "dist\KDDesk\KDDesk.exe"
+if (Test-Path $exePath) {
+    $running = Get-Process -Name "KDDesk" -ErrorAction SilentlyContinue
+    if ($running) {
+        $pids = ($running | ForEach-Object { $_.Id }) -join ", "
+        Write-Error "KDDesk.exe is running (PID $pids) - close it before building."
+        exit 1
+    }
+}
+
 Write-Host "Running PyInstaller ..."
 uv run pyinstaller kddesk.spec --noconfirm
 if ($LASTEXITCODE -ne 0) {
@@ -106,3 +120,14 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Installer finished: dist\KDDesk-Setup-$version.exe"
+
+# Project plan, stage 8Д.3: "uv sync --extra windows" above can rewrite
+# uv.lock to match pyproject.toml - if it did, release.ps1's git-clean check
+# rejects the release until this is committed too. Surfaced here, right
+# after a successful build, rather than as a surprise from release.ps1.
+$lockDirty = & git status --porcelain -- uv.lock
+if ($lockDirty) {
+    Write-Host ""
+    Write-Host "NOTE: uv.lock changed during this build. Commit it together with" -ForegroundColor Yellow
+    Write-Host "app/version.py, pyproject.toml, and CHANGELOG.md before running release.ps1." -ForegroundColor Yellow
+}

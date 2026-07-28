@@ -62,3 +62,15 @@ def update_download_dir() -> Path:
     reason to re-derive them by hand here.
     """
     return Path(tempfile.gettempdir()) / "KDDesk-update"
+
+
+def update_pending_marker_path() -> Path:
+    """Marker recording an update that was launched but whose completion
+    was never observed by this process (project plan, stage 8Д.3) - crash,
+    forced shutdown, or a watcher that never got to write
+    ``install_result.txt`` (see ``app/updater.py``). Lives under
+    ``kddesk_data_dir()``, not ``update_download_dir()``: it must survive
+    independently of the disposable ``%TEMP%`` scratch directory that
+    ``install_result.txt`` itself lives in and that gets removed on every
+    startup regardless of outcome (see ``consume_install_result``)."""
+    return kddesk_data_dir() / "update_pending.json"

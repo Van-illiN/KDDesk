@@ -95,6 +95,7 @@ class MainWindow(QWidget):
         trust_store: TrustStore,
         updater: Updater | None = None,
         install_result: InstallResult | None = None,
+        pending_update_target: str | None = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
@@ -142,6 +143,19 @@ class MainWindow(QWidget):
             message = install_result_message(install_result)
             if message is not None:
                 self._update_banner.show_error(message)
+        elif pending_update_target is not None:
+            # Project plan, stage 8Д.3 - install_result.txt never appeared
+            # at all (the watcher died before writing anything, the
+            # original incident this guards against), so there's no precise
+            # InstallResult to report - just that an update to this version
+            # was started and never confirmed done.
+            logger.error(
+                "Previous update to %s never completed (marker found on startup).",
+                pending_update_target,
+            )
+            self._update_banner.show_error(
+                f"Предыдущее обновление до версии {pending_update_target} не завершилось."
+            )
 
         self._viewer: ViewerWindow | None = None
         self._active_wrapper: ReconnectingController | None = None
@@ -466,7 +480,7 @@ class MainWindow(QWidget):
         manifest = self._pending_manifest
         assert manifest is not None
         watcher_future = self._bridge.submit(
-            self._updater.spawn_watcher(installer_path, manifest.sha256)
+            self._updater.spawn_watcher(installer_path, manifest.sha256, manifest.version)
         )
         watcher_future.add_done_callback(lambda f: self._watcher_spawned.emit(f))
 

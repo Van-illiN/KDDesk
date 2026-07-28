@@ -38,7 +38,7 @@ from app.paths import update_download_dir
 from app.session_password import generate_session_password
 from app.trust import TrustStore
 from app.update_keys import TRUSTED_RELEASE_PUBLIC_KEYS
-from app.updater import Updater, consume_install_result
+from app.updater import Updater, check_update_pending_marker, consume_install_result
 from app.version import __version__
 from app.webrtc.host_session import HostSession
 
@@ -87,6 +87,13 @@ def main() -> None:
     # here, before anything else touches it. Pure disk I/O, no Qt needed
     # yet, so this runs ahead of QApplication.
     install_result = consume_install_result(update_download_dir())
+    # Project plan, stage 8Д.3: only consulted when install_result.txt
+    # itself never appeared - if it did, it already says precisely what
+    # happened (including a plain "cancelled" for a declined UAC prompt),
+    # which is more useful than this marker's generic "didn't finish".
+    pending_update_target = (
+        check_update_pending_marker(__version__) if install_result is None else None
+    )
 
     app = QApplication(sys.argv)
     # Project plan, stage 8В: closing the main window minimizes to tray
@@ -183,7 +190,14 @@ def main() -> None:
         bridge.submit(updater.run_forever())
 
     window = MainWindow(
-        bridge, config, identity, host_session, trust_store, updater, install_result
+        bridge,
+        config,
+        identity,
+        host_session,
+        trust_store,
+        updater,
+        install_result,
+        pending_update_target,
     )
     tray = SystemTray(app, window)
     window.set_tray(tray)

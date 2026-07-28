@@ -137,12 +137,13 @@ client/app/update_keys.py
 client/tests/test_release_tools.py
 client/tests/test_update_keys.py
 
-# --- клиентская часть автообновления (этап 8Д.1) ---
+# --- клиентская часть автообновления (этап 8Д.1, исправления 8Д.3) ---
 client/app/updater.py
 client/app/gui/update_banner.py
 client/app/gui/update_confirm_dialog.py
 client/tests/test_updater.py
 client/tests/test_update_banner.py
+client/tests/test_host_session_concurrent_start_shutdown.py
 
 # --- конфиги модулей (зависимости, ruff/mypy/pytest) ---
 # Добавлены в этапе 8Д.2: cryptography объявлена явно, у pytest появился

@@ -15,6 +15,7 @@ import secrets
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
+import websockets
 from aiortc import (
     InvalidStateError,
     RTCConfiguration,
@@ -271,23 +272,60 @@ class HostSession:
             self.on_status_change(status, detail)
 
     async def start(self) -> None:
-        """Connect to the signaling server and start waiting for offers."""
-        self._signaling = SignalingClient(self.server, self.device_id, self._identity.fingerprint())
-        self._signaling.on_disconnect = self._on_signaling_disconnect
+        """Connect to the signaling server and start waiting for offers.
+
+        Bugfix (project plan, stage 8Д.3): a live acceptance run logged an
+        unhandled ``AttributeError: 'NoneType' object has no attribute
+        'ice_servers_payload'`` right around registration - a shutdown
+        submitted through the same ``AsyncBridge`` loop (e.g. the app
+        quitting shortly after launch, while this coroutine was still
+        awaiting ``connect()`` below) calls ``shutdown()``, which sets
+        ``self._signaling`` to ``None``; ``connect()`` itself completes
+        anyway (a concurrent ``SignalingClient.close()`` racing early
+        enough is a no-op - see its own body), and the next line used to
+        read ``self._signaling.ice_servers_payload`` straight off the
+        now-``None`` attribute. Identical to the bug ``ControllerSession
+        .start()`` fixed at stage 7.1 - same pattern here: ``signaling``
+        (the local variable) stays a valid reference regardless of what
+        happens to ``self._signaling``, and the ``self._signaling is not
+        signaling`` checks below detect "we were shut down concurrently"
+        and bail out quietly instead of touching stale state.
+        """
+        signaling = SignalingClient(self.server, self.device_id, self._identity.fingerprint())
+        self._signaling = signaling
+        signaling.on_disconnect = self._on_signaling_disconnect
         try:
-            await self._signaling.connect()
+            await signaling.connect()
+        except (OSError, websockets.ConnectionClosed) as exc:
+            # Unlike ControllerSession.start()'s equivalent branch, this
+            # does not re-raise on a genuine (non-race) failure: start() is
+            # fire-and-forget via bridge.submit() (see app/gui/__main__.py),
+            # so a raise here would only ever surface as "Unhandled error in
+            # background task" - exactly the unexplained line the stage
+            # 8Д.3 incident logged, with the host left in no particular
+            # status at all. Reporting a proper "failed" status here is
+            # what makes a genuine connection failure visible instead.
+            if self._signaling is not signaling:
+                return
+            self._signaling = None
+            self._set_status("failed", str(exc))
+            return
         except RegistrationRejected as exc:
             # Project plan, stage 8А: the signaling server now refuses to
             # hand out a device_id that's already live under a different
             # device's key - impossible before this stage (device IDs used
             # to be single-use random strings), a real scenario now that
             # they're stable per device (see client/app/identity.py).
+            if self._signaling is not signaling:
+                return
             self._signaling = None
             self._set_status("failed", exc.message)
             return
-        self._ice_configuration = build_rtc_configuration(self._signaling.ice_servers_payload)
-        self._signaling.on(MessageType.OFFER, self._on_offer)
-        self._signaling.on(MessageType.ERROR, self._on_error)
+        if self._signaling is not signaling:
+            return
+        self._ice_configuration = build_rtc_configuration(signaling.ice_servers_payload)
+        signaling.on(MessageType.OFFER, self._on_offer)
+        signaling.on(MessageType.ERROR, self._on_error)
         self._set_status("waiting", None)
 
     async def _on_error(self, message: SignalingMessage) -> None:

@@ -63,6 +63,12 @@ $GuardedPaths = @(
     'client/app/webrtc/host_session.py'
 )
 
+# Project plan, stage 8Д.3: a Niderlandy->Moskva handshake doesn't always
+# fit inside 10s, and a connection that goes quiet for a while (large scp
+# uploads, slow links) used to have nothing keeping it alive. Shared by
+# every ssh/scp invocation below so none of them are exempt.
+$SshOpts = @('-o', 'LogLevel=QUIET', '-o', 'ConnectTimeout=30', '-o', 'ServerAliveInterval=5')
+
 function Write-Step ($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
 function Write-Ok   ($msg) { Write-Host "  OK: $msg" -ForegroundColor Green }
 function Write-Skip ($msg) { Write-Host "  SKIP: $msg" -ForegroundColor DarkGray }
@@ -84,7 +90,7 @@ function Invoke-ReleaseTool ($arguments) {
 }
 
 function Invoke-Ssh ($command, $what) {
-    $output = & ssh -o LogLevel=QUIET $SshTarget $command
+    $output = & ssh @SshOpts $SshTarget $command
     if ($LASTEXITCODE -ne 0) { Fail "$what (exit code $LASTEXITCODE)" }
     return $output
 }
@@ -135,15 +141,26 @@ Write-Ok 'klyuch reliza vhodit v TRUSTED_RELEASE_PUBLIC_KEYS klienta'
 # ---- Download the current server state -------------------------------
 Write-Step 'Sostoyanie servera'
 
-# Explicit reachability check first. Without it an unreachable VPS looks
+# Explicit reachability check first, separate from the directory check
+# below (project plan, stage 8Д.3: these used to share one message - "net
+# svyazi ili net kataloga" - and a live release run saw a plain connection
+# drop reported three times in a row as "the directory doesn't exist",
+# which sent someone off to recreate something that was already there).
+# Without a reachability check at all, an unreachable VPS would also look
 # exactly like "no version.json yet", i.e. a first release - and the run
 # would go on computing a manifest against an empty history.
-& ssh -o LogLevel=QUIET -o ConnectTimeout=10 $SshTarget "test -d '$RemoteDir'" | Out-Null
+& ssh @SshOpts $SshTarget "true" | Out-Null
 if ($LASTEXITCODE -ne 0) {
-    Fail ("net svyazi s serverom ili net kataloga $RemoteDir na ${SshTarget}`n" +
+    Fail "net svyazi s serverom ${SshTarget}"
+}
+Write-Ok "$SshTarget dostupen"
+
+& ssh @SshOpts $SshTarget "test -d '$RemoteDir'" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Fail ("katalog $RemoteDir ne suschestvuet na ${SshTarget}`n" +
           '  Sozday ego odin raz - sm. deploy/DEPLOY.md, razdel 6A.')
 }
-Write-Ok "$SshTarget dostupen, $RemoteDir na meste"
+Write-Ok "$RemoteDir na meste"
 
 $LocalMani    = Join-Path $WorkDir 'version.json'
 $LocalRel     = Join-Path $WorkDir 'releases.json'
@@ -152,10 +169,10 @@ $NewMani      = Join-Path $WorkDir 'version.new.json'
 $NewIndex     = Join-Path $WorkDir 'index.html'
 $NewReadme    = Join-Path $WorkDir 'README.txt'
 
-& ssh -o LogLevel=QUIET $SshTarget "test -f '$RemoteMani'" | Out-Null
+& ssh @SshOpts $SshTarget "test -f '$RemoteMani'" | Out-Null
 $HasRemoteManifest = ($LASTEXITCODE -eq 0)
 if ($HasRemoteManifest) {
-    Invoke-Checked 'scp' @('-q', "${SshTarget}:$RemoteMani", $LocalMani) 'scp version.json'
+    Invoke-Checked 'scp' (@('-q') + $SshOpts + @("${SshTarget}:$RemoteMani", $LocalMani)) 'scp version.json'
     $remoteVersion = (Get-Content $LocalMani -Raw | ConvertFrom-Json).version
     Write-Ok "na servere seychas $remoteVersion"
 }
@@ -163,9 +180,9 @@ else {
     Write-Ok 'version.json na servere net - eto pervyy reliz'
 }
 
-& ssh -o LogLevel=QUIET $SshTarget "test -f '$RemoteRel'" | Out-Null
+& ssh @SshOpts $SshTarget "test -f '$RemoteRel'" | Out-Null
 if ($LASTEXITCODE -eq 0) {
-    Invoke-Checked 'scp' @('-q', "${SshTarget}:$RemoteRel", $LocalRel) 'scp releases.json'
+    Invoke-Checked 'scp' (@('-q') + $SshOpts + @("${SshTarget}:$RemoteRel", $LocalRel)) 'scp releases.json'
 }
 else {
     Write-Ok 'releases.json na servere net - nachinaem istoriyu s nulya'
@@ -219,13 +236,13 @@ if ($IsRevokeMode) {
     }
 
     Write-Step 'Vykladka'
-    Invoke-Checked 'scp' @('-q', $NewRel, "${SshTarget}:$RemoteRel") 'scp releases.json'
-    Invoke-Checked 'scp' @('-q', $NewIndex, "${SshTarget}:$RemoteDir/$($cfg.index_filename)") 'scp index.html'
-    Invoke-Checked 'scp' @('-q', $NewReadme, "${SshTarget}:$RemoteDir/$($cfg.readme_filename)") 'scp README.txt'
+    Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewRel, "${SshTarget}:$RemoteRel")) 'scp releases.json'
+    Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewIndex, "${SshTarget}:$RemoteDir/$($cfg.index_filename)")) 'scp index.html'
+    Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewReadme, "${SshTarget}:$RemoteDir/$($cfg.readme_filename)")) 'scp README.txt'
 
     # Manifest last, via a temporary name: a client polling right now must
     # never read a half-written file.
-    Invoke-Checked 'scp' @('-q', $NewMani, "${SshTarget}:$RemoteMani.tmp") 'scp version.json'
+    Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewMani, "${SshTarget}:$RemoteMani.tmp")) 'scp version.json'
     Invoke-Ssh "mv '$RemoteMani.tmp' '$RemoteMani'" 'mv version.json' | Out-Null
     Write-Ok "manifest obnovlen: $($manifest.version)"
 
@@ -426,7 +443,7 @@ if ($DryRun) {
 $RemoteExe = "$RemoteDir/$($plan.installer_file)"
 
 Write-Step "Zalivka: $($plan.installer_file)"
-Invoke-Checked 'scp' @('-q', $ExePath, "${SshTarget}:$RemoteExe.tmp") 'scp .exe'
+Invoke-Checked 'scp' (@('-q') + $SshOpts + @($ExePath, "${SshTarget}:$RemoteExe.tmp")) 'scp .exe'
 Invoke-Ssh "mv '$RemoteExe.tmp' '$RemoteExe'" 'mv .exe' | Out-Null
 Write-Ok 'zalit'
 
@@ -445,13 +462,13 @@ if ($remoteSum -ne $update.sha256) {
 Write-Ok $remoteSum
 
 Write-Step 'Zalivka metadannykh'
-Invoke-Checked 'scp' @('-q', $NewRel, "${SshTarget}:$RemoteRel") 'scp releases.json'
-Invoke-Checked 'scp' @('-q', $NewIndex, "${SshTarget}:$RemoteDir/$($cfg.index_filename)") 'scp index.html'
-Invoke-Checked 'scp' @('-q', $NewReadme, "${SshTarget}:$RemoteDir/$($cfg.readme_filename)") 'scp README.txt'
+Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewRel, "${SshTarget}:$RemoteRel")) 'scp releases.json'
+Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewIndex, "${SshTarget}:$RemoteDir/$($cfg.index_filename)")) 'scp index.html'
+Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewReadme, "${SshTarget}:$RemoteDir/$($cfg.readme_filename)")) 'scp README.txt'
 Write-Ok 'releases.json, index.html, README.txt'
 
 Write-Step 'Zalivka manifesta (poslednim)'
-Invoke-Checked 'scp' @('-q', $NewMani, "${SshTarget}:$RemoteMani.tmp") 'scp version.json'
+Invoke-Checked 'scp' (@('-q') + $SshOpts + @($NewMani, "${SshTarget}:$RemoteMani.tmp")) 'scp version.json'
 Invoke-Ssh "mv '$RemoteMani.tmp' '$RemoteMani'" 'mv version.json' | Out-Null
 Write-Ok "opublikovana versiya $($manifest.version)"
 
