@@ -69,7 +69,12 @@ $GuardedPaths = @(
 # every ssh/scp invocation below so none of them are exempt.
 $SshOpts = @('-o', 'LogLevel=QUIET', '-o', 'ConnectTimeout=30', '-o', 'ServerAliveInterval=5')
 
-function Write-Step ($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan }
+# [Console]::Out.Flush() after Write-Host: without it, a step whose first
+# real work is a native command (git/ssh/scp) can have its own stdout reach
+# the console before this header does when output is captured/redirected -
+# the "strazh razryada" VNIMANIE block used to appear with no "=== Proverka 7
+# ===" above it because of exactly this ordering race.
+function Write-Step ($msg) { Write-Host "`n=== $msg ===" -ForegroundColor Cyan; [Console]::Out.Flush() }
 function Write-Ok   ($msg) { Write-Host "  OK: $msg" -ForegroundColor Green }
 function Write-Skip ($msg) { Write-Host "  SKIP: $msg" -ForegroundColor DarkGray }
 function Write-Plan ($msg) { Write-Host "  $msg" -ForegroundColor Yellow }
@@ -93,6 +98,26 @@ function Invoke-Ssh ($command, $what) {
     $output = & ssh @SshOpts $SshTarget $command
     if ($LASTEXITCODE -ne 0) { Fail "$what (exit code $LASTEXITCODE)" }
     return $output
+}
+
+# Only the installer upload gets retried - everything else in this script
+# is instant, and only this one transfer (tens to ~150 MB) is long enough
+# for a mid-transfer "Couldn't send packet: Broken pipe" to actually show up
+# (the 1.3.2 release needed three scp attempts). Cleans up *.tmp in
+# $RemoteDir before every attempt, not just after a failed one, so a partial
+# upload never sits there as 70-120 MB of orphaned garbage - previously that
+# needed manual cleanup on the server.
+function Invoke-ScpInstallerWithRetry ($localPath, $remoteTmpPath, $maxAttempts = 3) {
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        Invoke-Ssh "rm -f '$RemoteDir'/*.tmp" 'ochistka *.tmp na servere' | Out-Null
+        & scp -q @SshOpts $localPath $remoteTmpPath
+        if ($LASTEXITCODE -eq 0) { return }
+        if ($attempt -eq $maxAttempts) {
+            Fail "scp .exe: popytka $attempt iz $maxAttempts ne udalas (exit code $LASTEXITCODE)"
+        }
+        Write-Host "  scp .exe: popytka $attempt iz $maxAttempts ne udalas (exit code $LASTEXITCODE), povtor cherez 5 s..." -ForegroundColor Yellow
+        Start-Sleep -Seconds 5
+    }
 }
 
 if (-not (Test-Path (Join-Path $ClientDir 'release_tools.py'))) {
@@ -443,7 +468,7 @@ if ($DryRun) {
 $RemoteExe = "$RemoteDir/$($plan.installer_file)"
 
 Write-Step "Zalivka: $($plan.installer_file)"
-Invoke-Checked 'scp' (@('-q') + $SshOpts + @($ExePath, "${SshTarget}:$RemoteExe.tmp")) 'scp .exe'
+Invoke-ScpInstallerWithRetry $ExePath "${SshTarget}:$RemoteExe.tmp"
 Invoke-Ssh "mv '$RemoteExe.tmp' '$RemoteExe'" 'mv .exe' | Out-Null
 Write-Ok 'zalit'
 

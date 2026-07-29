@@ -47,6 +47,7 @@ from app.trust import TrustStore
 from app.updater import (
     CheckOutcome,
     InstallResult,
+    InstallSucceeded,
     UnsupportedFormat,
     UpdateAvailable,
     UpdateDownloadError,
@@ -55,6 +56,7 @@ from app.updater import (
     load_update_state,
     mark_tray_notified,
 )
+from app.version import __version__
 from app.webrtc.controller_session import ControllerSession
 from app.webrtc.host_session import HostSession
 from app.webrtc.reconnecting_controller import ReconnectingController
@@ -85,6 +87,7 @@ class MainWindow(QWidget):
     _update_check_result = Signal(object)  # CheckOutcome
     _download_finished = Signal(object)  # concurrent.futures.Future[Path]
     _watcher_spawned = Signal(object)  # concurrent.futures.Future[None]
+    _download_progress = Signal(int, int)  # received, total (bytes)
 
     def __init__(
         self,
@@ -96,6 +99,7 @@ class MainWindow(QWidget):
         updater: Updater | None = None,
         install_result: InstallResult | None = None,
         pending_update_target: str | None = None,
+        after_update: bool = False,
     ) -> None:
         super().__init__()
         self._bridge = bridge
@@ -131,6 +135,7 @@ class MainWindow(QWidget):
         self._update_check_result.connect(self._on_update_check_result)
         self._download_finished.connect(self._on_download_finished)
         self._watcher_spawned.connect(self._on_watcher_spawned)
+        self._download_progress.connect(self._on_download_progress)
         if updater is not None:
             updater.on_check_result = self._update_check_result.emit
 
@@ -143,6 +148,12 @@ class MainWindow(QWidget):
             message = install_result_message(install_result)
             if message is not None:
                 self._update_banner.show_error(message)
+            elif after_update and isinstance(install_result, InstallSucceeded):
+                # Project plan, stage 8Е: the restart after a silent update
+                # (installer.iss's --after-update, see app/gui/__main__.py)
+                # otherwise gives no sign anything happened - the person who
+                # clicked "Обновить" is left guessing whether it worked.
+                self._update_banner.show_info(f"KDDesk обновлён до версии {__version__}.")
         elif pending_update_target is not None:
             # Project plan, stage 8Д.3 - install_result.txt never appeared
             # at all (the watcher died before writing anything, the
@@ -460,9 +471,12 @@ class MainWindow(QWidget):
 
     def _start_update(self, manifest: UpdateManifest) -> None:
         assert self._updater is not None
-        self._update_banner.show_downloading()
-        future = self._bridge.submit(self._updater.download(manifest))
+        self._update_banner.show_downloading(manifest.size)
+        future = self._bridge.submit(self._updater.download(manifest, self._download_progress.emit))
         future.add_done_callback(lambda f: self._download_finished.emit(f))
+
+    def _on_download_progress(self, received: int, total: int) -> None:
+        self._update_banner.set_download_progress(received, total)
 
     def _on_download_finished(self, future: "concurrent.futures.Future[Path]") -> None:
         assert self._updater is not None
@@ -479,6 +493,7 @@ class MainWindow(QWidget):
         installer_path = future.result()
         manifest = self._pending_manifest
         assert manifest is not None
+        self._update_banner.show_installing()
         watcher_future = self._bridge.submit(
             self._updater.spawn_watcher(installer_path, manifest.sha256, manifest.version)
         )

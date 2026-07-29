@@ -116,7 +116,12 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Запустить KDDesk"; Fla
 ; ShouldRestartAfterSilentUpdate below, which is true exactly when Setup
 ; was launched with /KDDESKRESTART=1 (app/updater.py's watcher script
 ; passes this explicitly; a normal interactive/manual run never does).
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: ShouldRestartAfterSilentUpdate
+; --after-update (project plan, stage 8Е) tells app/gui/__main__.py to show
+; the window instead of minimizing to tray, and to report the install
+; result in the update banner - a silent restart that came back to the
+; tray with no visible sign of anything left the person who clicked
+; "Обновить" unable to tell whether it worked.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--after-update"; Flags: nowait runasoriginaluser; Check: ShouldRestartAfterSilentUpdate
 
 [UninstallRun]
 ; TODO(ux): runasoriginaluser в [UninstallRun] не поддерживается Inno Setup.

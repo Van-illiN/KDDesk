@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator, Sequence
@@ -53,6 +54,14 @@ _DOWNLOAD_TIMEOUT_SECONDS = 60.0
 _CHUNK_SIZE = 65536
 _ERROR_CANCELLED = 1223  # Windows ERROR_CANCELLED - user declined the UAC prompt
 _WAIT_ITERATIONS = 120  # ~2 minutes at ~1s/iteration - see spawn_update_watcher
+
+# A 121 MB download at 64 KB/chunk is ~1900 chunks - calling on_progress on
+# every one of them would flood Qt's event queue (project plan, stage 8Е: a
+# live acceptance run's banner sat on an unchanged "загрузка" for the whole
+# ~3 minutes since there was no progress reporting at all yet). Throttled on
+# both axes so neither a fast LAN nor a slow link over-reports.
+_PROGRESS_MIN_INTERVAL_SECONDS = 0.2
+_PROGRESS_MIN_PERCENT_STEP = 1
 
 
 # --------------------------------------------------------------------------
@@ -280,11 +289,28 @@ class UpdateDownloadError(Exception):
 
 FetchStream = Callable[[str], Iterator[bytes]]
 
+# received bytes, total bytes expected (manifest.size) - called from
+# whichever thread download_installer runs on (see Updater.download's
+# docstring for how the GUI marshals this across the thread boundary).
+ProgressCallback = Callable[[int, int], None]
 
-def download_installer(fetch_stream: FetchStream, manifest: UpdateManifest, dest_dir: Path) -> Path:
+
+def download_installer(
+    fetch_stream: FetchStream,
+    manifest: UpdateManifest,
+    dest_dir: Path,
+    on_progress: ProgressCallback | None = None,
+) -> Path:
     """Downloads the installer named by ``manifest`` into ``dest_dir``,
     verifying its size and SHA256. ``fetch_stream`` is injected (a chunked
     bytes iterator over a URL) so tests never touch the network.
+
+    ``on_progress``, if given, is called with (received, total) as bytes
+    arrive - rate-limited to roughly once per 200ms and once per percentage
+    point (see the module-level constants) so a megabyte-chunked download
+    can't flood the caller with thousands of calls. The very last call (once
+    the whole file has been read) always fires regardless of the limiter,
+    so a caller driving a progress bar never gets stuck below 100%.
     """
     if manifest.size <= 0 or manifest.size > _MAX_INSTALLER_SIZE:
         raise UpdateDownloadError(f"объявленный размер установщика недопустим: {manifest.size}")
@@ -295,6 +321,8 @@ def download_installer(fetch_stream: FetchStream, manifest: UpdateManifest, dest
 
     logger.info("Downloading installer from %s (%d bytes expected).", manifest.url, manifest.size)
     digest = hashlib.sha256()
+    last_progress_time = 0.0
+    last_progress_percent = -1
     try:
         with dest_path.open("wb") as handle:
             written = 0
@@ -306,9 +334,22 @@ def download_installer(fetch_stream: FetchStream, manifest: UpdateManifest, dest
                     raise UpdateDownloadError("скачанный файл превысил заявленный размер")
                 handle.write(chunk)
                 digest.update(chunk)
+                if on_progress is not None:
+                    now = time.monotonic()
+                    percent = (written * 100) // manifest.size
+                    if (
+                        now - last_progress_time >= _PROGRESS_MIN_INTERVAL_SECONDS
+                        and percent - last_progress_percent >= _PROGRESS_MIN_PERCENT_STEP
+                    ):
+                        on_progress(written, manifest.size)
+                        last_progress_time = now
+                        last_progress_percent = percent
     except Exception:
         dest_path.unlink(missing_ok=True)
         raise
+
+    if on_progress is not None:
+        on_progress(written, manifest.size)
 
     logger.info("Download finished: %s (%d bytes).", dest_path, written)
 
@@ -664,9 +705,19 @@ class Updater:
         if self.on_check_result is not None:
             self.on_check_result(outcome)
 
-    async def download(self, manifest: UpdateManifest) -> Path:
+    async def download(
+        self, manifest: UpdateManifest, on_progress: ProgressCallback | None = None
+    ) -> Path:
+        """``on_progress`` (if given) is invoked from the background thread
+        this runs on (``asyncio.to_thread``), same as ``on_check_result`` -
+        the GUI layer must marshal it into a Qt signal rather than touching
+        widgets from it directly."""
         return await asyncio.to_thread(
-            download_installer, _fetch_installer_stream, manifest, update_download_dir()
+            download_installer,
+            _fetch_installer_stream,
+            manifest,
+            update_download_dir(),
+            on_progress,
         )
 
     async def spawn_watcher(self, installer_path: Path, sha256: str, target_version: str) -> None:

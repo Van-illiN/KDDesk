@@ -53,6 +53,14 @@ def main() -> None:
         help="Start minimized to the tray instead of showing the window "
         "(used by autostart - see app/autostart.py)",
     )
+    parser.add_argument(
+        "--after-update",
+        action="store_true",
+        help="This launch is the restart after a silent auto-update "
+        "(passed by installer.iss's [Run] line, project plan stage 8Е) - "
+        "shows the window instead of minimizing to tray, and reports the "
+        "install result in the update banner",
+    )
     autostart_group = parser.add_mutually_exclusive_group()
     autostart_group.add_argument(
         "--enable-autostart",
@@ -198,6 +206,7 @@ def main() -> None:
         updater,
         install_result,
         pending_update_target,
+        args.after_update,
     )
     tray = SystemTray(app, window)
     window.set_tray(tray)
@@ -218,7 +227,10 @@ def main() -> None:
 
     app.aboutToQuit.connect(on_about_to_quit)
 
-    if not args.minimized:
+    # --after-update (project plan, stage 8Е) always shows the window - the
+    # person who clicked "Обновить" is waiting to see the result, not a
+    # background restart like --minimized's autostart case.
+    if not args.minimized or args.after_update:
         window.show()
 
     sys.exit(app.exec())

@@ -233,6 +233,74 @@ def test_download_installer_rejects_an_absurd_declared_size(tmp_path: Path) -> N
         download_installer(lambda _url: iter([b"x"]), manifest, tmp_path)
 
 
+def test_download_installer_reports_increasing_progress_ending_at_full_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """project plan, stage 8Е: the progress bar's whole point is bytes going
+    up, so the rate limiter must still let a call through once both enough
+    time and enough percent have passed."""
+    import hashlib
+
+    payload = b"x" * 1000
+    manifest = _manifest(
+        sha256=hashlib.sha256(payload).hexdigest(),
+        size=len(payload),
+    )
+    # 10 chunks of 100 bytes = 10 percentage points apart, with fake time
+    # ticking forward well past the 200ms floor between each - nothing here
+    # should get throttled away.
+    fake_time = [0.0]
+
+    def _tick() -> float:
+        fake_time[0] += 1.0
+        return fake_time[0]
+
+    monkeypatch.setattr("app.updater.time.monotonic", _tick)
+
+    calls: list[tuple[int, int]] = []
+    chunks = [payload[i : i + 100] for i in range(0, len(payload), 100)]
+    download_installer(
+        lambda _url: iter(chunks), manifest, tmp_path, lambda r, t: calls.append((r, t))
+    )
+
+    assert len(calls) >= 2
+    received_values = [c[0] for c in calls]
+    assert received_values == sorted(received_values)
+    assert calls[-1] == (1000, 1000)
+
+
+def test_download_installer_final_progress_call_is_never_suppressed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frozen time means the 200ms floor never clears, so every in-loop call
+    except the first would normally be throttled away - the final call must
+    still fire regardless."""
+    import hashlib
+
+    payload = b"y" * 1000
+    manifest = _manifest(sha256=hashlib.sha256(payload).hexdigest(), size=len(payload))
+    monkeypatch.setattr("app.updater.time.monotonic", lambda: 0.0)
+
+    calls: list[tuple[int, int]] = []
+    chunks = [payload[i : i + 100] for i in range(0, len(payload), 100)]
+    download_installer(
+        lambda _url: iter(chunks), manifest, tmp_path, lambda r, t: calls.append((r, t))
+    )
+
+    assert calls[-1] == (1000, 1000)
+
+
+def test_download_installer_without_a_callback_is_unaffected(tmp_path: Path) -> None:
+    import hashlib
+
+    payload = b"z" * 100
+    manifest = _manifest(sha256=hashlib.sha256(payload).hexdigest(), size=len(payload))
+
+    path = download_installer(lambda _url: iter([payload]), manifest, tmp_path)
+
+    assert path.read_bytes() == payload
+
+
 # --- update_state.json (notified_tray_version only) -----------------------
 
 
