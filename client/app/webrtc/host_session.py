@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import logging
 import secrets
+import time
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
@@ -25,7 +26,6 @@ from aiortc import (
 )
 from protocol import (
     AuthMessage,
-    ErrorPayload,
     InputEvent,
     MessageType,
     SDPPayload,
@@ -43,7 +43,8 @@ from app.trust import TrustStore
 from app.webrtc.codec_tuning import apply_codec_tuning, log_and_get_pair_type, set_bitrate_ceiling
 from app.webrtc.ice_config import build_rtc_configuration
 from app.webrtc.password_lockout import PasswordLockout
-from app.webrtc.signaling import RegistrationRejected, SignalingClient
+from app.webrtc.signaling import RegistrationRejected
+from app.webrtc.signaling_hub import SignalingHub, SignalingSubscription
 from app.webrtc.track import ScreenShareTrack
 from app.webrtc.verification import (
     build_auth_message,
@@ -72,8 +73,19 @@ _MAX_PASSWORD_ATTEMPTS = 3
 _MAX_AUTH_WAIT_FOR_HISTORY = (
     _MAX_PASSWORD_ATTEMPTS * (_PASSWORD_PROMPT_TIMEOUT + _AUTH_TIMEOUT) + 30.0
 )
-_SIGNALING_RECONNECT_INITIAL_DELAY = 2.0
-_SIGNALING_RECONNECT_MAX_DELAY = 30.0
+# Project plan, stage 9З: how long a connection may sit between "Answer sent"
+# and "connected" before the host gives its single session slot back.
+#
+# On every successful session in the logs that gap is 2-3 seconds. aioice only
+# declares ICE failed after roughly 60, and a pc stuck in "connecting" (ICE
+# never converged, but never gave up either) reaches neither "failed" nor
+# "closed" - so the connectionstatechange handler, the only thing that used to
+# free the slot, never ran and the host answered every later offer with "busy"
+# until the app was restarted. 20 s is ~7x the observed success time and well
+# short of 60, so the slot comes back before a user starts reaching for the
+# restart. See _arm_connect_watchdog for why the human at the confirmation
+# prompt is not on this clock.
+_CONNECT_TIMEOUT = 20.0
 
 _DeclineReason = Literal["declined", "timeout", "busy", "not_accepting"]
 
@@ -197,11 +209,22 @@ class HostSession:
         trust_store: TrustStore,
         password: str | None = None,
         session_password: str | None = None,
+        hub: SignalingHub | None = None,
     ) -> None:
         self.server = server
         self._identity = identity
         self.device_id = identity.device_id
         self._trust_store = trust_store
+        # Project plan, stage 9З: the signaling connection belongs to the hub,
+        # never to a session. Passing one in is how the GUI guarantees the
+        # whole process shares a single connection - the host publishes it as
+        # `self.hub` and every controller attempt is built from that one (see
+        # app/gui/connect_screen.py). Building a private one when none is
+        # given keeps the single-role entry points (app/host.py, and every
+        # test that constructs a session directly) working untouched; only
+        # then does this session own it and close it in shutdown().
+        self.hub = hub if hub is not None else SignalingHub(server, identity)
+        self._owns_hub = hub is None
         # Whether strangers are admitted right now - None means "not
         # accepting" (before "Начать", or after "Остановить"); when set, its
         # value is always self.session_password (see below). Mutated live by
@@ -229,9 +252,9 @@ class HostSession:
         # started, nothing happened yet".
         self.current_status: tuple[str, str | None] = ("connecting", None)
 
-        self._signaling: SignalingClient | None = None
-        # Overwritten in start()/_reconnect_signaling() once the signaling
-        # server's REGISTER ack is known - this default (project plan,
+        self._subscription: SignalingSubscription | None = None
+        # Overwritten in start() once the signaling server's REGISTER ack is
+        # known - this default (project plan,
         # stage 7.0) only applies for the brief window before that, and
         # matches today's behavior if the server never sends ICE config at
         # all (see app/webrtc/ice_config.py).
@@ -241,9 +264,15 @@ class HostSession:
         self._injector: InputInjector | None = None
         self._warned_no_control = False
         self._verified = False
-        self._reconnecting = False
-        self._reconnect_task: asyncio.Task[None] | None = None
         self._control_channel: RTCDataChannel | None = None
+        # Project plan, stage 9З: frees the single session slot when a
+        # connection never gets past "connecting" - see _CONNECT_TIMEOUT and
+        # _arm_connect_watchdog.
+        self._connect_watchdog: asyncio.Task[None] | None = None
+        # When the pc currently holding the slot was created (time.monotonic).
+        # Only read for logging, so a "busy" decline can say whether it's
+        # turning away an offer for a healthy session or for a dead one.
+        self._session_started_at: float | None = None
         # Cancelled explicitly in stop_session() *before* pc.close() - see
         # ControllerSession._trust_task's comment (project plan, stage 8Б)
         # for why a still-pending trust-check task was empirically found to
@@ -280,28 +309,31 @@ class HostSession:
         'ice_servers_payload'`` right around registration - a shutdown
         submitted through the same ``AsyncBridge`` loop (e.g. the app
         quitting shortly after launch, while this coroutine was still
-        awaiting ``connect()`` below) calls ``shutdown()``, which sets
-        ``self._signaling`` to ``None``; ``connect()`` itself completes
-        anyway (a concurrent ``SignalingClient.close()`` racing early
-        enough is a no-op - see its own body), and the next line used to
-        read ``self._signaling.ice_servers_payload`` straight off the
-        now-``None`` attribute. Identical to the bug ``ControllerSession
-        .start()`` fixed at stage 7.1 - same pattern here: ``signaling``
-        (the local variable) stays a valid reference regardless of what
-        happens to ``self._signaling``, and the ``self._signaling is not
-        signaling`` checks below detect "we were shut down concurrently"
-        and bail out quietly instead of touching stale state.
+        awaiting the signaling handshake below) tore the session's state
+        down mid-flight, and the next line used to read that attribute off
+        the now-``None`` client. Identical to the bug ``ControllerSession
+        .start()`` fixed at stage 7.1.
+
+        The shape of the fix is unchanged at stage 9З, only what it compares
+        against: ``subscription`` (the local variable) stays a valid
+        reference regardless of what happens to ``self._subscription``, and
+        the ``self._subscription is not subscription`` checks below detect
+        "we were shut down concurrently" and bail out quietly instead of
+        touching stale state. The token now changes per attempt in place of
+        the client object, which no longer belongs to this session at all.
         """
         # Project plan, stage 9В: applied once per process, before the
         # first offer could possibly arrive - see codec_tuning.py's module
         # docstring for why this is a monkeypatch and not aiortc config.
         apply_codec_tuning()
 
-        signaling = SignalingClient(self.server, self.device_id, self._identity.fingerprint())
-        self._signaling = signaling
-        signaling.on_disconnect = self._on_signaling_disconnect
+        subscription = self.hub.subscribe("host", {MessageType.OFFER: self._on_offer})
+        self._subscription = subscription
+        subscription.on_signaling_lost = self._on_signaling_lost
+        subscription.on_reconnected = self._on_reconnected
+        subscription.on_registration_rejected = self._on_registration_rejected
         try:
-            await signaling.connect()
+            await self.hub.ensure_connected()
         except (OSError, websockets.ConnectionClosed) as exc:
             # Unlike ControllerSession.start()'s equivalent branch, this
             # does not re-raise on a genuine (non-race) failure: start() is
@@ -311,41 +343,28 @@ class HostSession:
             # 8Д.3 incident logged, with the host left in no particular
             # status at all. Reporting a proper "failed" status here is
             # what makes a genuine connection failure visible instead.
-            if self._signaling is not signaling:
+            if self._subscription is not subscription:
                 return
-            self._signaling = None
             self._set_status("failed", str(exc))
             return
         except RegistrationRejected as exc:
-            # Project plan, stage 8А: the signaling server now refuses to
-            # hand out a device_id that's already live under a different
-            # device's key - impossible before this stage (device IDs used
-            # to be single-use random strings), a real scenario now that
-            # they're stable per device (see client/app/identity.py).
-            if self._signaling is not signaling:
+            # Project plan, stage 8А: the signaling server refuses to hand
+            # out a device_id that's already live under a different device's
+            # key - impossible before that stage (device IDs used to be
+            # single-use random strings), a real scenario now that they're
+            # stable per device (see client/app/identity.py). The hub also
+            # reports this through on_registration_rejected, for the case
+            # where it happens later rather than right here.
+            if self._subscription is not subscription:
                 return
-            self._signaling = None
             self._set_status("failed", exc.message)
             return
-        if self._signaling is not signaling:
+        if self._subscription is not subscription:
             return
-        self._ice_configuration = build_rtc_configuration(signaling.ice_servers_payload)
-        signaling.on(MessageType.OFFER, self._on_offer)
-        signaling.on(MessageType.ERROR, self._on_error)
+        self._ice_configuration = build_rtc_configuration(self.hub.ice_servers_payload)
         self._set_status("waiting", None)
 
-    async def _on_error(self, message: SignalingMessage) -> None:
-        # Minimum reaction requested (project plan, stage 6A bugfix): don't
-        # crash, just make the failure visible - e.g. the rate limiter in
-        # signaling-server/app/rate_limiter.py rejecting an OFFER from some
-        # controller shows up here.
-        payload = ErrorPayload.model_validate(message.payload)
-        logger.warning("Signaling server reported an error: %s", payload.message)
-
-    def _on_signaling_disconnect(self) -> None:
-        if self._reconnecting:
-            return
-        self._reconnecting = True
+    def _on_signaling_lost(self) -> None:
         if self._pc is None:
             self._set_status("signaling_lost", None)
         else:
@@ -354,51 +373,34 @@ class HostSession:
             # status change for something that isn't affecting their video.
             logger.warning(
                 "Signaling connection lost while a controller is connected - "
-                "the active session is unaffected; reconnecting to the "
-                "signaling server in the background."
+                "the active session is unaffected; the hub is reconnecting in "
+                "the background."
             )
-        self._reconnect_task = asyncio.ensure_future(self._reconnect_signaling())
 
-    async def _reconnect_signaling(self) -> None:
-        delay = _SIGNALING_RECONNECT_INITIAL_DELAY
-        while True:
-            await asyncio.sleep(delay)
-            signaling = SignalingClient(self.server, self.device_id, self._identity.fingerprint())
-            signaling.on_disconnect = self._on_signaling_disconnect
-            try:
-                await signaling.connect()
-            except OSError:
-                # Server still unreachable - keep trying, no attempt limit
-                # (project plan, stage 6A) but cap the delay so we don't end
-                # up waiting minutes between tries.
-                # TODO(mvp): a permanently wrong --server URL loops forever
-                # here too - disambiguating "misconfigured" from "server
-                # temporarily down" is out of scope for this MVP policy.
-                delay = min(delay * 2, _SIGNALING_RECONNECT_MAX_DELAY)
-                continue
-            except RegistrationRejected as exc:
-                # Project plan, stage 8А: someone else grabbed this
-                # device_id while we were briefly disconnected - retrying
-                # won't fix that on its own, so stop looping and surface it
-                # instead (see start()'s own handling of the same exception).
-                self._reconnecting = False
-                self._set_status("failed", exc.message)
-                return
+    def _on_reconnected(self) -> None:
+        """The other half of :meth:`_on_signaling_lost`.
 
-            self._signaling = signaling
-            self._ice_configuration = build_rtc_configuration(signaling.ice_servers_payload)
-            self._signaling.on(MessageType.OFFER, self._on_offer)
-            self._reconnecting = False
-            logger.info("Reconnected to the signaling server.")
-            if self._pc is None:
-                self._set_status("waiting", None)
-            # else: an active P2P session's status was never changed above,
-            # so there's nothing to restore.
-            return
+        Called explicitly by the hub rather than inferred from the next
+        incoming message: "signaling_lost" is a status a user is looking at,
+        and nothing else would ever clear it on a host that is simply sitting
+        idle waiting for offers.
+        """
+        self._ice_configuration = build_rtc_configuration(self.hub.ice_servers_payload)
+        if self._pc is None:
+            self._set_status("waiting", None)
+        # else: an active session's status was never changed above, so there
+        # is nothing to restore.
+
+    def _on_registration_rejected(self, message: str) -> None:
+        # Terminal (project plan, stage 8А/9З): the hub has stopped retrying,
+        # so no further offer can ever arrive. An already-established P2P
+        # session keeps running - it doesn't depend on signaling - but it
+        # won't be reconnectable once it drops.
+        self._set_status("failed", message)
 
     async def _decline(self, controller_id: str, reason: _DeclineReason) -> None:
-        assert self._signaling is not None
-        await self._signaling.send_connect_declined(controller_id, reason)
+        assert self._subscription is not None
+        await self._subscription.send_connect_declined(controller_id, reason)
 
     async def _try_admit_stranger(self, controller_id: str) -> bool:
         """The gate ordinary strangers (project plan, stage 8Б - anyone not
@@ -422,8 +424,8 @@ class HostSession:
         if not self.require_confirmation:
             return True
 
-        assert self._signaling is not None
-        await self._signaling.send_connect_pending(controller_id)
+        assert self._subscription is not None
+        await self._subscription.send_connect_pending(controller_id)
         self._set_status("pending", controller_id)
 
         allowed = False
@@ -453,8 +455,22 @@ class HostSession:
         if self._pc is not None:
             # TODO(mvp): single active session only - proper reconnect /
             # multi-session support is future work (see project plan, stage 7).
+            #
+            # The state of the occupying session is logged too (stage 9З):
+            # "a healthy session is in progress" and "a dead session is
+            # squatting the slot" produced identical lines before, which is
+            # what made the stuck-in-connecting bug so hard to recognise.
+            age = (
+                "unknown"
+                if self._session_started_at is None
+                else f"{time.monotonic() - self._session_started_at:.1f}s"
+            )
             logger.warning(
-                "Already have an active connection, declining new offer from %s", controller_id
+                "Declining offer from %s: slot busy (occupant age=%s, state=%s, verified=%s)",
+                controller_id,
+                age,
+                self._pc.connectionState,
+                self._verified,
             )
             await self._decline(controller_id, "busy")
             return
@@ -486,6 +502,7 @@ class HostSession:
         pc = RTCPeerConnection(configuration=self._ice_configuration)
         self._pc = pc
         self._verified = False
+        self._session_started_at = time.monotonic()
 
         @pc.on("connectionstatechange")
         async def on_connectionstatechange() -> None:
@@ -496,7 +513,11 @@ class HostSession:
             # already replaced this one (e.g. stop_session() followed
             # quickly by a new offer). Tearing down unconditionally would
             # wipe out the new, unrelated connection's state.
-            if pc.connectionState in ("closed", "failed", "disconnected") and self._pc is pc:
+            if self._pc is not pc:
+                return
+            if pc.connectionState == "connected":
+                self._cancel_connect_watchdog()
+            elif pc.connectionState in ("closed", "failed", "disconnected"):
                 await self._teardown_connection()
 
         @pc.on("iceconnectionstatechange")
@@ -535,9 +556,52 @@ class HostSession:
             await asyncio.sleep(0.1)
 
         assert pc.localDescription is not None
-        assert self._signaling is not None
-        await self._signaling.send_answer(controller_id, pc.localDescription.sdp)
+        assert self._subscription is not None
+        await self._subscription.send_answer(controller_id, pc.localDescription.sdp)
         logger.info("Answer sent to %s", controller_id)
+        self._arm_connect_watchdog(pc, controller_id)
+
+    def _arm_connect_watchdog(self, pc: RTCPeerConnection, controller_id: str) -> None:
+        """Start the clock on this connection reaching "connected".
+
+        Armed here, after the answer goes out, and deliberately not earlier:
+        the confirmation prompt a human may sit in front of for as long as
+        they like is handled by _try_admit_stranger, which runs *before* this
+        pc is created at all. So the human is never on this clock by
+        construction - don't reorder those two without revisiting this.
+        """
+
+        async def watchdog() -> None:
+            await asyncio.sleep(_CONNECT_TIMEOUT)
+            if self._pc is not pc or pc.connectionState == "connected":
+                return
+            logger.warning(
+                "Connection from %s never reached 'connected' within %.0fs - freeing the session "
+                "slot (connection=%s, ice=%s, gathering=%s, verified=%s)",
+                controller_id,
+                _CONNECT_TIMEOUT,
+                pc.connectionState,
+                pc.iceConnectionState,
+                pc.iceGatheringState,
+                self._verified,
+            )
+            await self.stop_session()
+
+        self._cancel_connect_watchdog()
+        self._connect_watchdog = asyncio.ensure_future(watchdog())
+
+    def _cancel_connect_watchdog(self) -> None:
+        watchdog = self._connect_watchdog
+        self._connect_watchdog = None
+        if watchdog is None or watchdog.done():
+            return
+        # The watchdog fires stop_session(), which reaches this method - never
+        # cancel ourselves from inside our own body, or the CancelledError
+        # lands on stop_session's next await and leaves the teardown half
+        # done, which is exactly the stuck slot this was written to clear.
+        if watchdog is asyncio.current_task():
+            return
+        watchdog.cancel()
 
     def _wire_input_channel(self, channel: RTCDataChannel) -> None:
         @channel.on("message")
@@ -995,6 +1059,8 @@ class HostSession:
             # must be stopped explicitly or the process would hang on exit.
             self._track.stop()
             self._track = None
+        self._cancel_connect_watchdog()
+        self._session_started_at = None
         self._pc = None
         self._control_channel = None
         self._injector = None
@@ -1041,11 +1107,12 @@ class HostSession:
         this stage is staying registered/listening for trusted devices in
         the background regardless of which screen is showing."""
         await self.stop_session()
-        if self._reconnect_task is not None:
-            self._reconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reconnect_task
-            self._reconnect_task = None
-        if self._signaling is not None:
-            await self._signaling.close()
-            self._signaling = None
+        subscription = self._subscription
+        self._subscription = None
+        if subscription is not None:
+            self.hub.unsubscribe(subscription)
+        # Only if nobody handed us one: a hub passed in from outside is
+        # shared with the controller side and belongs to whoever built it
+        # (app/gui/__main__.py closes it at process exit).
+        if self._owns_hub:
+            await self.hub.close()

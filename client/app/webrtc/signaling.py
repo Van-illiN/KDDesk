@@ -24,6 +24,17 @@ logger = logging.getLogger(__name__)
 
 Handler = Callable[[SignalingMessage], Awaitable[None]]
 
+# Every SignalingClient that has connected and not yet closed, keyed by
+# device_id (project plan, stage 9З). The signaling server keeps exactly one
+# connection per device_id and evicts the previous one on every new
+# registration, so a process holding two of them under the same ID knocks
+# itself offline in a loop - that was the 1.5.0 defect. SignalingHub is now the
+# only thing that builds a client, which should make a second one impossible;
+# this registry is the runtime alarm for the case where a future change
+# reintroduces one anyway, since the symptom (a connection that silently stops
+# receiving) is otherwise very hard to read from a log.
+_live_clients: dict[str, list["SignalingClient"]] = {}
+
 
 class RegistrationRejected(Exception):
     """Raised by :meth:`SignalingClient.connect` when the server refuses
@@ -48,8 +59,13 @@ class SignalingClient:
     """
 
     def __init__(
-        self, server_url: str, device_id: str, public_key_fingerprint: str | None = None
+        self,
+        server_url: str,
+        device_id: str,
+        public_key_fingerprint: str | None = None,
+        owner: str = "unknown",
     ) -> None:
+        self._owner = owner
         self._url = f"{server_url.rstrip('/')}/ws/{device_id}"
         if public_key_fingerprint is not None:
             self._url += f"?{PUBLIC_KEY_FINGERPRINT_QUERY_PARAM}={quote(public_key_fingerprint)}"
@@ -98,8 +114,32 @@ class SignalingClient:
                 self.ice_servers_payload = IceServersPayload.model_validate(ack.payload)
             except ValidationError:
                 logger.warning("REGISTER ack had a malformed ICE servers payload, ignoring it.")
-        logger.info("Registered with signaling server as %s", self._device_id)
+        logger.info(
+            "Registered with signaling server as %s (owner=%s)", self._device_id, self._owner
+        )
+        self._register_as_live()
         self._listen_task = asyncio.create_task(self._listen())
+
+    def _register_as_live(self) -> None:
+        live = _live_clients.setdefault(self._device_id, [])
+        live.append(self)
+        if len(live) > 1:
+            logger.error(
+                "Two live signaling connections for device %s (owners: %s) - the server keeps "
+                "only one and will evict the older; this process is about to knock itself "
+                "offline. See SignalingHub (project plan, stage 9З).",
+                self._device_id,
+                ", ".join(client._owner for client in live),
+            )
+
+    def _forget_as_live(self) -> None:
+        live = _live_clients.get(self._device_id)
+        if live is None:
+            return
+        if self in live:
+            live.remove(self)
+        if not live:
+            del _live_clients[self._device_id]
 
     async def _listen(self) -> None:
         assert self._connection is not None
@@ -122,6 +162,7 @@ class SignalingClient:
             self._closing = True
             raise
         finally:
+            self._forget_as_live()
             # Only fire for an *unexpected* drop - close() sets _closing
             # before cancelling this task, so a deliberate shutdown doesn't
             # also look like a disconnect to callers.
@@ -197,6 +238,8 @@ class SignalingClient:
 
     async def close(self) -> None:
         self._closing = True
+        self._forget_as_live()
+        logger.info("Closing signaling connection for %s (owner=%s)", self._device_id, self._owner)
         if self._listen_task is not None:
             self._listen_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

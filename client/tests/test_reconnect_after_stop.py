@@ -25,6 +25,7 @@ from app.trust import TrustStore
 from app.webrtc.controller_session import ControllerSession
 from app.webrtc.host_session import HostSession
 from app.webrtc.reconnecting_controller import ReconnectingController
+from app.webrtc.signaling_hub import SignalingHub
 
 pytestmark = pytest.mark.integration
 
@@ -128,9 +129,13 @@ async def _run_stop_notifies_controller_scenario(url: str, tmp_path: Path) -> No
     host.require_confirmation = False
     await host.start()
 
-    wrapper = ReconnectingController(
-        url, make_identity("stopnotify-test-ctrl"), host.device_id, _PASSWORD
-    )
+    controller_identity = make_identity("stopnotify-test-ctrl")
+    # Owned by this scenario, not by the wrapper: ReconnectingController.close()
+    # deliberately leaves a hub it was handed alone (project plan, stage 9З) -
+    # in the GUI that hub belongs to the HostSession and closing the viewer
+    # must not take the host's registration down with it.
+    controller_hub = SignalingHub(url, controller_identity)
+    wrapper = ReconnectingController(controller_hub, controller_identity, host.device_id, _PASSWORD)
     statuses: list[tuple[str, str]] = []
     connected: asyncio.Future[None] = asyncio.get_event_loop().create_future()
 
@@ -156,6 +161,7 @@ async def _run_stop_notifies_controller_scenario(url: str, tmp_path: Path) -> No
     assert underlying.host_ended_session is True
 
     await wrapper.close()
+    await controller_hub.close()
 
     # Same device_id as the wrapper used - must be able to connect again
     # without anything left over from the previous attempt getting in the way.

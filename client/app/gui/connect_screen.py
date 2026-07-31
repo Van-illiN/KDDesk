@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidg
 from app.gui.async_bridge import AsyncBridge
 from app.identity import DeviceIdentity
 from app.webrtc.reconnecting_controller import ReconnectingController
+from app.webrtc.signaling_hub import SignalingHub
 
 logger = logging.getLogger(__name__)
 
@@ -56,13 +57,18 @@ class ConnectScreen(QWidget):
     def __init__(
         self,
         bridge: AsyncBridge,
-        server: str,
+        hub: SignalingHub,
         identity: DeviceIdentity,
         initial_target_id: str | None = None,
     ) -> None:
         super().__init__()
         self._bridge = bridge
-        self._server = server
+        # The process's one signaling connection, taken from the HostSession
+        # that owns it (project plan, stage 9З). Deliberately a hub and not a
+        # server URL: this screen has no way to build a second connection, so
+        # the "host and controller evict each other on the server" defect
+        # cannot be reintroduced here by an argument quietly going missing.
+        self._hub = hub
         self._identity = identity
         self._session: ReconnectingController | None = None
         # Bugfix (project plan, stage 7.1): nothing used to stop a second
@@ -159,7 +165,7 @@ class ConnectScreen(QWidget):
             await self._session.close()
             self._session = None
 
-        wrapper = ReconnectingController(self._server, self._identity, target_id, password)
+        wrapper = ReconnectingController(self._hub, self._identity, target_id, password)
         # Plain attribute, not a Qt signal: never touches a widget, and a
         # single reference assignment is atomic under the GIL - a GUI-thread
         # read (_go_back) racing this write can only ever see the old or the

@@ -38,7 +38,8 @@ from pydantic import ValidationError
 from app.identity import DeviceIdentity
 from app.webrtc.ice_config import build_rtc_configuration
 from app.webrtc.input_channel import InputChannel
-from app.webrtc.signaling import RegistrationRejected, SignalingClient
+from app.webrtc.signaling import Handler, RegistrationRejected
+from app.webrtc.signaling_hub import SignalingHub, SignalingSubscription
 from app.webrtc.verification import (
     build_auth_message,
     derive_session_key,
@@ -52,6 +53,25 @@ logger = logging.getLogger(__name__)
 _AUTH_TIMEOUT = 10.0
 _TRUST_TIMEOUT = 10.0
 _PING_TIMEOUT = 2.0
+
+# Project plan, stage 9З: how long to wait after "Offer sent" before telling
+# the user something instead of nothing. Before this, that log line was simply
+# where the story ended - the GUI sat on "Ждём ответа от хоста..." forever.
+#
+# 15 s: a host that is going to answer does so in about 5 (accept -> answer in
+# the logs), so this is triple the observed time and still short enough that a
+# wrong ID doesn't feel like a hang.
+_ANSWER_TIMEOUT = 15.0
+# ... unless the host told us it's showing its confirmation prompt, in which
+# case a *human* is now in the loop and 15 s is nothing. The host's own
+# _CONFIRMATION_TIMEOUT is 30 s, after which it auto-declines and tells us, so
+# this only has to outlast that plus travel time: waiting 45 s guarantees we
+# hear the host's real verdict instead of timing out just before it arrives.
+_ANSWER_TIMEOUT_PENDING = 45.0
+# From a valid answer to a working connection. Matches the host's own
+# _CONNECT_TIMEOUT so both sides give up on a stalled ICE negotiation at
+# roughly the same moment rather than one waiting on the other.
+_ICE_TIMEOUT = 20.0
 
 _DECLINE_MESSAGES = {
     "declined": "Хост отклонил подключение.",
@@ -131,12 +151,21 @@ class ControllerSession:
         identity: DeviceIdentity,
         target_id: str,
         password: str | None = None,
+        hub: SignalingHub | None = None,
     ) -> None:
         self.server = server
         self._identity = identity
         self.device_id = identity.device_id
         self.target_id = target_id
         self._password = password
+        # Project plan, stage 9З: normally the process-wide hub, shared with
+        # the HostSession - hosting and connecting out from the same machine
+        # used to open two connections under one device_id and evict each
+        # other on the server. A private one is built only when nobody hands
+        # one over (app/controller.py, and tests that build a session
+        # directly); only then is it this session's to close.
+        self.hub = hub if hub is not None else SignalingHub(server, identity)
+        self._owns_hub = hub is None
 
         self.on_status_change: StatusCallback | None = None
         self.on_track: Callable[[MediaStreamTrack], None] | None = None
@@ -144,7 +173,7 @@ class ControllerSession:
         # Project plan, stage 8Е - see PasswordCallback's docstring.
         self.on_password_required: PasswordCallback | None = None
 
-        self._signaling: SignalingClient | None = None
+        self._subscription: SignalingSubscription | None = None
         # Built by _setup_peer_connection(), called from start() once the
         # signaling server's ICE config is known (project plan, stage
         # 7.0) - see the class docstring for why this moved out of
@@ -179,6 +208,16 @@ class ControllerSession:
         # human via on_password_required.
         self._trust_task: asyncio.Task[None] | None = None
         self._auth_task: asyncio.Task[None] | None = None
+        # Project plan, stage 9З: the single "somebody should have said
+        # something by now" task. One slot, not three, because the phases are
+        # strictly sequential - waiting for an answer, then waiting for ICE -
+        # and re-arming makes the handover explicit. See _arm_answer_watchdog.
+        self._watchdog: asyncio.Task[None] | None = None
+        self._answer_received = False
+        # Set by the CONNECT_PENDING handler: the host is showing its
+        # confirmation prompt, so a human is now the slow part. Changes both
+        # how long we wait and what we say when we stop waiting.
+        self._host_is_asking = False
 
     def _setup_peer_connection(self, ice_configuration: RTCConfiguration) -> None:
         pc = RTCPeerConnection(configuration=ice_configuration)
@@ -533,13 +572,108 @@ class ControllerSession:
             self._pending_ping = None
         return time.monotonic() - sent_at
 
-    def _on_signaling_disconnect(self) -> None:
+    def _on_signaling_lost(self) -> None:
+        """The hub lost its connection and is reconnecting.
+
+        A verified session doesn't care - it stopped depending on signaling
+        the moment the P2P connection came up.
+
+        An *unverified* attempt is over, though, and the right move is to say
+        so immediately rather than let _ANSWER_TIMEOUT run out (project plan,
+        stage 9З). The offer went out on a socket the server has since
+        dropped; the host is answering into it, and that answer cannot arrive
+        on the replacement connection. Waiting the full 15 s would buy nothing
+        and would end with "Хост не отвечает" - blaming a host that answered
+        perfectly well. The message says what actually happened, and says to
+        try again, because ReconnectingController deliberately doesn't retry a
+        first attempt on its own (see its class docstring).
+        """
         if self._verified:
-            # The P2P session doesn't depend on the signaling connection
-            # once established - nothing for the caller to react to.
             logger.info("Signaling connection closed (P2P session already established).")
-        else:
-            self._set_status("failed", "Связь с сигнальным сервером потеряна.")
+            return
+        logger.warning("Signaling connection lost before the answer arrived - abandoning attempt.")
+        self._cancel_watchdog()
+        # Released here and not left to stop(): this attempt is over, and a
+        # subscription outliving it would keep the hub reconnecting on its
+        # behalf - re-registering the device_id just to hold it, and evicting
+        # whichever connection legitimately has it by then. See
+        # SignalingHub._on_disconnect for the other half of this.
+        subscription = self._subscription
+        self._subscription = None
+        if subscription is not None:
+            self.hub.unsubscribe(subscription)
+        self._set_status(
+            "failed", "Связь с сервером прервалась во время подключения. Попробуй ещё раз."
+        )
+
+    def _on_registration_rejected(self, message: str) -> None:
+        # Project plan, stage 8А: this device_id is live under a different
+        # key. Terminal for the whole process - the hub has stopped retrying.
+        self._cancel_watchdog()
+        self._set_status("failed", message)
+
+    def _cancel_watchdog(self) -> None:
+        if self._watchdog is not None and not self._watchdog.done():
+            self._watchdog.cancel()
+        self._watchdog = None
+
+    def _arm_answer_watchdog(self, timeout: float) -> None:
+        """(Re)start the "somebody should have said something by now" clock.
+
+        Re-armed rather than extended in place when CONNECT_PENDING arrives:
+        that message means the deadline's *reason* changed - from "a machine
+        should have replied" to "a human is being asked" - so it restarts from
+        that moment with the longer budget, which is what makes the eventual
+        message able to name the right cause.
+        """
+
+        async def watchdog() -> None:
+            await asyncio.sleep(timeout)
+            if self._answer_received:
+                return
+            if self._host_is_asking:
+                logger.warning(
+                    "No answer from %s within %.0fs (the host was showing its confirmation "
+                    "prompt - it never came back with a verdict)",
+                    self.target_id,
+                    timeout,
+                )
+                self._set_status("failed", "Хост не подтвердил подключение.")
+                return
+            logger.warning(
+                "No answer from %s within %.0fs (offer sent, no CONNECT_PENDING received - "
+                "the host never picked the offer up)",
+                self.target_id,
+                timeout,
+            )
+            self._set_status("failed", "Хост не отвечает. Проверь ID и что устройство в сети.")
+
+        self._cancel_watchdog()
+        self._watchdog = asyncio.ensure_future(watchdog())
+
+    def _arm_ice_watchdog(self) -> None:
+        """The third distinct failure: the answer arrived and was applied, but
+        the connection never came up. Worth telling apart from the two above -
+        it means the two peers found each other and could not build a path,
+        which is a network/NAT problem, not a wrong ID or an unattended host.
+        """
+
+        async def watchdog() -> None:
+            await asyncio.sleep(_ICE_TIMEOUT)
+            pc = self._pc
+            if pc is None or pc.connectionState == "connected":
+                return
+            logger.warning(
+                "Answer applied but ICE never reached 'connected' within %.0fs "
+                "(connection=%s, ice=%s)",
+                _ICE_TIMEOUT,
+                pc.connectionState,
+                pc.iceConnectionState,
+            )
+            self._set_status("failed", "Не удалось установить прямое соединение.")
+
+        self._cancel_watchdog()
+        self._watchdog = asyncio.ensure_future(watchdog())
 
     async def start(self) -> None:
         """Register with the signaling server and call the host.
@@ -547,61 +681,74 @@ class ControllerSession:
         Bugfix (project plan, stage 7.1): a double-click on "Подключиться"
         (or "Назад" clicked mid-connect - see app/gui/connect_screen.py)
         used to call ``stop()`` on this exact instance while this coroutine
-        was still awaiting ``connect()`` below. ``stop()`` sets
-        ``self._signaling`` to ``None`` - by the time this coroutine woke
-        back up (``connect()`` itself completing successfully regardless,
-        since a concurrent ``SignalingClient.close()`` racing early enough
-        is a no-op - see its own body), the next line used to read
-        ``self._signaling.ice_servers_payload`` and crash with
+        was still awaiting the signaling handshake below, tearing down the
+        state the next line was about to read and crashing with
         ``AttributeError: 'NoneType' object has no attribute
-        'ice_servers_payload'``. ``signaling`` (the local variable) stays a
-        valid reference throughout regardless of what happens to
-        ``self._signaling`` - the ``self._signaling is not signaling``
-        checks below are what detect "we were stopped/replaced concurrently"
-        and bail out quietly instead of touching now-stale state.
+        'ice_servers_payload'``.
+
+        ``subscription`` (the local variable) stays a valid reference
+        throughout regardless of what happens to ``self._subscription`` - the
+        ``self._subscription is not subscription`` checks below are what
+        detect "we were stopped/replaced concurrently" and bail out quietly
+        instead of touching now-stale state. At stage 9З the connection became
+        shared and stopped being this session's to replace, so the token being
+        compared is the subscription rather than the client; every check keeps
+        the meaning it had, and one of them gains importance - see the one
+        after ICE gathering.
         """
-        signaling = SignalingClient(self.server, self.device_id, self._identity.fingerprint())
-        self._signaling = signaling
-        signaling.on_disconnect = self._on_signaling_disconnect
+        handlers: dict[MessageType, Handler] = {}
+        subscription = self.hub.subscribe("controller", handlers)
+        self._subscription = subscription
+        subscription.on_signaling_lost = self._on_signaling_lost
+        subscription.on_registration_rejected = self._on_registration_rejected
         try:
-            await signaling.connect()
+            await self.hub.ensure_connected()
         except (OSError, websockets.ConnectionClosed):
-            # A concurrent stop() can close this exact signaling connection
-            # while connect() is still in flight (e.g. once it has a real
-            # socket/is waiting on the REGISTER ack) - only swallow this if
-            # that's really what happened; a genuine network failure while
-            # nobody asked to stop should still be visible.
-            if self._signaling is not signaling:
+            # A concurrent stop() used to close this exact signaling
+            # connection while connect() was in flight; the socket belongs to
+            # the hub now, so what this catches is narrower but still real -
+            # we were stopped or replaced while the hub was connecting. Only
+            # swallow it if that's really what happened; a genuine network
+            # failure while nobody asked to stop should still be visible.
+            if self._subscription is not subscription:
                 return
             raise
         except RegistrationRejected as exc:
             # Project plan, stage 8А: this device_id is already live under
             # a different key - impossible before stable per-device IDs.
-            if self._signaling is not signaling:
+            if self._subscription is not subscription:
                 return
             self._set_status("failed", exc.message)
             return
-        if self._signaling is not signaling:
+        if self._subscription is not subscription:
             return
 
-        self._setup_peer_connection(build_rtc_configuration(signaling.ice_servers_payload))
+        self._setup_peer_connection(build_rtc_configuration(subscription.ice_servers_payload))
         assert self._pc is not None
         pc = self._pc
 
         async def on_answer(message: SignalingMessage) -> None:
+            self._answer_received = True
             payload = SDPPayload.model_validate(message.payload)
             await pc.setRemoteDescription(RTCSessionDescription(sdp=payload.sdp, type=payload.type))
             logger.info("Answer applied, connection is being established.")
+            # Hand the clock over: from here the question is no longer
+            # "will anyone reply" but "will ICE converge".
+            self._arm_ice_watchdog()
 
         async def on_peer_unavailable(_message: SignalingMessage) -> None:
             logger.error("Host %s is not reachable via the signaling server.", self.target_id)
+            self._cancel_watchdog()
             self._set_status("failed", "Устройство с таким ID не в сети.")
 
         async def on_connect_pending(_message: SignalingMessage) -> None:
+            self._host_is_asking = True
+            self._arm_answer_watchdog(_ANSWER_TIMEOUT_PENDING)
             self._set_status("pending", "Ждём подтверждения на хосте...")
 
         async def on_connect_declined(message: SignalingMessage) -> None:
             payload = ConnectDeclinedPayload.model_validate(message.payload)
+            self._cancel_watchdog()
             self._set_status(
                 "failed", _DECLINE_MESSAGES.get(payload.reason, "Подключение отклонено.")
             )
@@ -609,17 +756,22 @@ class ControllerSession:
         async def on_error(message: SignalingMessage) -> None:
             # Without this, an ERROR from the server (e.g. the rate limiter
             # in signaling-server/app/rate_limiter.py rejecting an OFFER)
-            # went completely unhandled - SignalingClient just logs "no
-            # handler registered" at debug level and the caller is left
-            # stuck on "Ждём ответа от хоста..." forever.
+            # went completely unhandled and the caller was left stuck on
+            # "Ждём ответа от хоста..." forever. The hub routes ERROR here
+            # whenever a controller attempt is live, for this reason.
             payload = ErrorPayload.model_validate(message.payload)
+            self._cancel_watchdog()
             self._set_status("failed", payload.message)
 
-        signaling.on(MessageType.ANSWER, on_answer)
-        signaling.on(MessageType.PEER_UNAVAILABLE, on_peer_unavailable)
-        signaling.on(MessageType.CONNECT_PENDING, on_connect_pending)
-        signaling.on(MessageType.CONNECT_DECLINED, on_connect_declined)
-        signaling.on(MessageType.ERROR, on_error)
+        handlers.update(
+            {
+                MessageType.ANSWER: on_answer,
+                MessageType.PEER_UNAVAILABLE: on_peer_unavailable,
+                MessageType.CONNECT_PENDING: on_connect_pending,
+                MessageType.CONNECT_DECLINED: on_connect_declined,
+                MessageType.ERROR: on_error,
+            }
+        )
 
         # The controller only receives video, it doesn't send any track -
         # without an explicit recvonly transceiver, createOffer() would
@@ -637,15 +789,37 @@ class ControllerSession:
         while pc.iceGatheringState != "complete":
             await asyncio.sleep(0.1)
 
-        if self._signaling is not signaling:
+        # The most load-bearing of these checks (project plan, stage 9З): ICE
+        # gathering above takes seconds, which is plenty of time for "Назад"
+        # or a second attempt to have superseded this one. It used to be
+        # backstopped by the send simply failing on a socket stop() had
+        # closed; the shared connection stays open, so without this check an
+        # abandoned attempt's offer would now really go out. (The send would
+        # raise SubscriptionExpired even so - this is the quiet, expected
+        # path, that is the alarm.)
+        if self._subscription is not subscription:
             return
 
         assert pc.localDescription is not None
         self._set_status("connecting", "Ждём ответа от хоста...")
-        await signaling.send_offer(self.target_id, pc.localDescription.sdp)
+        await subscription.send_offer(self.target_id, pc.localDescription.sdp)
         logger.info("Offer sent to %s, waiting for an answer ...", self.target_id)
+        self._arm_answer_watchdog(_ANSWER_TIMEOUT)
 
     async def stop(self) -> None:
+        # Released first, synchronously, before this method's first await -
+        # the contract SignalingHub relies on (project plan, stage 9З). It is
+        # what makes "is a controller subscription active?" - which decides
+        # where an incoming ERROR goes - a question with no ambiguous window
+        # between "stopping" and "stopped". It also expires the token, so any
+        # stale coroutine from this attempt that wakes up mid-teardown and
+        # tries to send raises SubscriptionExpired instead of talking to a
+        # connection that is still very much open.
+        subscription = self._subscription
+        self._subscription = None
+        if subscription is not None:
+            self.hub.unsubscribe(subscription)
+        self._cancel_watchdog()
         # Cancelled *before* pc.close() - see _trust_task's own comment for
         # why (project plan, stage 8Б); _auth_task (stage 8Е) needs the same
         # treatment now that it can wait on a human via on_password_required.
@@ -658,9 +832,8 @@ class ControllerSession:
         # stop()/close() races a concurrent connection attempt still
         # awaiting the signaling handshake (project plan, stage 7.0 -
         # before this, self._pc always existed since __init__ built it
-        # synchronously) - closing signaling alone is enough in that case.
+        # synchronously) - releasing the subscription alone is enough then.
         if self._pc is not None:
             await self._pc.close()
-        if self._signaling is not None:
-            await self._signaling.close()
-            self._signaling = None
+        if self._owns_hub:
+            await self.hub.close()

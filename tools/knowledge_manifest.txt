@@ -69,6 +69,7 @@ client/app/webrtc/input_channel.py
 client/app/webrtc/password_lockout.py
 client/app/webrtc/reconnecting_controller.py
 client/app/webrtc/signaling.py
+client/app/webrtc/signaling_hub.py
 client/app/webrtc/track.py
 client/app/webrtc/verification.py
 
@@ -81,9 +82,12 @@ client/tests/test_capture_mss.py
 client/tests/test_codec_tuning.py
 client/tests/test_concurrent_connect_stop.py
 client/tests/test_config.py
+client/tests/test_connection_timeouts.py
 client/tests/test_connections_screen.py
 client/tests/test_dispatch_input_event.py
 client/tests/test_duplicate_device_id.py
+client/tests/test_gui_single_signaling_client.py
+client/tests/test_host_and_controller_share_signaling.py
 client/tests/test_host_screen_stop_button.py
 client/tests/test_identity.py
 client/tests/test_input_event_serialization.py
@@ -94,6 +98,8 @@ client/tests/test_password_lockout.py
 client/tests/test_reconnect_after_stop.py
 client/tests/test_reconnecting_controller_auth_failed.py
 client/tests/test_session_password.py
+client/tests/test_shared_signaling_routing.py
+client/tests/test_signaling_hub.py
 client/tests/test_thumbnails.py
 client/tests/test_track.py
 client/tests/test_tray.py

@@ -1,5 +1,6 @@
 """WebSocket connection management for signaling."""
 
+import contextlib
 import logging
 
 from fastapi import WebSocket
@@ -52,6 +53,19 @@ class ConnectionManager:
         (project plan, stage 8А - a live device_id is no longer up for
         grabs by anyone who happens to connect first).
 
+        Replacement is atomic with respect to the event loop (project plan,
+        stage 9З): the new socket goes into ``_connections`` *before*
+        ``existing.close()`` is awaited, never after. That await is a
+        suspension point, and the socket it closes is exactly the one whose
+        handler is parked in ``websocket_endpoint``'s ``finally:
+        unregister(...)``. With the old ordering that handler woke up to find
+        itself still on record, walked straight past :meth:`unregister`'s
+        identity guard and popped the entry - the device went offline for the
+        duration of the close, and anything relayed through :meth:`send_to` in
+        that window came back PEER_UNAVAILABLE even though it was connected and
+        registered. Writing first makes the guard effective from the first
+        moment it can possibly be consulted.
+
         # TODO(этап 8Б / production): the fingerprint isn't verified by a
         # signature/challenge yet - an attacker who somehow learned another
         # device's public key fingerprint could still claim it here. Full
@@ -64,11 +78,22 @@ class ConnectionManager:
             existing_fingerprint = self._fingerprints.get(device_id)
             if not _fingerprints_compatible(existing_fingerprint, public_key_fingerprint):
                 return False
-            logger.warning("Replacing existing connection for device %s", device_id)
-            await existing.close()
+            logger.warning(
+                "Replacing existing connection for device %s (evicting peer %s)",
+                device_id,
+                getattr(existing, "client", None),
+            )
         self._connections[device_id] = websocket
         self._fingerprints[device_id] = public_key_fingerprint
         logger.info("Registered device %s (%d online)", device_id, len(self._connections))
+        if existing is not None:
+            # Suppressed: closing an already-dead socket can raise, and this
+            # registration has already succeeded - the new connection is live
+            # and the old one is gone either way. Letting the exception out
+            # here would abort websocket_endpoint *after* the swap, taking the
+            # new connection down with it.
+            with contextlib.suppress(Exception):
+                await existing.close()
         return True
 
     def unregister(self, device_id: str, websocket: WebSocket) -> None:
@@ -98,6 +123,10 @@ class ConnectionManager:
         """Send ``message`` to ``device_id``. Returns False if it's offline."""
         websocket = self._connections.get(device_id)
         if websocket is None:
+            # Logged (project plan, stage 9З): the caller turns this into a
+            # PEER_UNAVAILABLE, which used to be the *only* trace of a message
+            # being dropped - and said nothing about which device was missing.
+            logger.info("Dropping %s for offline device %s", message.type.value, device_id)
             return False
         await websocket.send_text(message.model_dump_json())
         return True

@@ -19,6 +19,7 @@ from conftest import make_identity
 
 from app.webrtc import reconnecting_controller as rc_module
 from app.webrtc.reconnecting_controller import ReconnectingController
+from app.webrtc.signaling_hub import SignalingHub
 
 
 class _FakeControllerSession:
@@ -27,7 +28,14 @@ class _FakeControllerSession:
 
     instances: list["_FakeControllerSession"] = []
 
-    def __init__(self, server: str, identity: object, target_id: str, password: str | None) -> None:
+    def __init__(
+        self,
+        server: str,
+        identity: object,
+        target_id: str,
+        password: str | None,
+        hub: object = None,
+    ) -> None:
         self.on_status_change = None
         self.on_track = None
         self.on_password_required = None
@@ -50,8 +58,9 @@ def test_auth_failed_does_not_trigger_a_reconnect(monkeypatch: pytest.MonkeyPatc
     statuses: list[tuple[str, str]] = []
 
     async def scenario() -> None:
+        identity = make_identity("reconnect-guard-test")
         wrapper = ReconnectingController(
-            "ws://example.invalid", make_identity("reconnect-guard-test"), "target-id", None
+            SignalingHub("ws://example.invalid", identity), identity, "target-id", None
         )
         wrapper.on_status_change = lambda status, message: statuses.append((status, message))
         await wrapper.start()

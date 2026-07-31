@@ -17,6 +17,7 @@ from aiortc.mediastreams import MediaStreamTrack
 
 from app.identity import DeviceIdentity
 from app.webrtc.controller_session import ControllerSession, PasswordCallback
+from app.webrtc.signaling_hub import SignalingHub
 
 logger = logging.getLogger(__name__)
 
@@ -66,12 +67,17 @@ class ReconnectingController:
 
     def __init__(
         self,
-        server: str,
+        hub: SignalingHub,
         identity: DeviceIdentity,
         target_id: str,
         password: str | None,
     ) -> None:
-        self._server = server
+        # Project plan, stage 9З: the process's single signaling connection,
+        # passed straight through to every attempt. Taking a hub rather than a
+        # server URL is deliberate - there is nothing here to build a second
+        # connection out of, so no future edit can silently give an attempt
+        # its own socket under the same device_id.
+        self._hub = hub
         self._identity = identity
         self._target_id = target_id
         self._password = password
@@ -96,10 +102,11 @@ class ReconnectingController:
 
     async def _connect_once(self) -> None:
         session = ControllerSession(
-            self._server,
+            self._hub.server,
             self._identity,
             self._target_id,
             self._password,
+            hub=self._hub,
         )
         self._session = session
 

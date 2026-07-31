@@ -207,9 +207,11 @@ class MainWindow(QWidget):
         self._stack.setCurrentWidget(screen)
 
     def _show_connect_screen(self, target_id: str | None = None) -> None:
-        screen = ConnectScreen(
-            self._bridge, self._config.signaling_server, self._identity, target_id
-        )
+        # The hub comes from the HostSession, which owns the process's one
+        # signaling connection (project plan, stage 9З) - not from the config,
+        # which would let this screen open a second one under the same
+        # device_id and reintroduce the eviction loop.
+        screen = ConnectScreen(self._bridge, self._host_session.hub, self._identity, target_id)
         screen.back_requested.connect(self._return_to_start)
         screen.track_received.connect(self._open_viewer)
         screen.session_started.connect(self._track_active_wrapper)
