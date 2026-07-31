@@ -208,7 +208,19 @@ def main() -> None:
         pending_update_target,
         args.after_update,
     )
-    tray = SystemTray(app, window)
+
+    def disconnect_active_session() -> None:
+        # Project plan, stage 9Д: same mechanism as HostScreen._stop_session
+        # (host_screen.py) - stop_session() is what actually ends the
+        # session and sends SessionEndMessage(reason="stopped"), so calling
+        # it here from the tray works regardless of whether the window (or
+        # even HostScreen) currently exists. Clearing password too rather
+        # than only calling stop_session() keeps this consistent with
+        # HostScreen's own "Остановить" button for the stranger case.
+        host_session.password = None
+        bridge.submit(host_session.stop_session())
+
+    tray = SystemTray(app, window, on_disconnect=disconnect_active_session)
     window.set_tray(tray)
     tray.show()
 

@@ -322,6 +322,13 @@ class MainWindow(QWidget):
     def _on_host_status_change(self, status: str, detail: str | None) -> None:
         if self._host_screen is not None:
             self._host_screen.apply_status(status, detail)
+        if self._tray is not None:
+            # Project plan, stage 9Д: the tray's "Разорвать подключение"
+            # needs to know whether a session is live independent of
+            # whether HostScreen currently exists (see SystemTray's
+            # docstring for why this subscription lives here, not there).
+            is_live = status in ("connected", "connected_trusted")
+            self._tray.set_active_session(detail if is_live else None)
         if status == "connected_trusted":
             # A trusted device just connected with zero user interaction -
             # surface the window (project plan, stage 8В) so the dismissal

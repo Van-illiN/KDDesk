@@ -41,6 +41,20 @@ def _format_for_display(device_id: str) -> str:
     return " ".join(device_id[i : i + 3] for i in range(0, len(device_id), 3))
 
 
+def _stop_button_enabled(password: str | None, status: str) -> bool:
+    """Whether "Остановить" should be clickable (project plan, stage 9Д).
+
+    Bugfix: this used to be the same flag as "are we accepting new
+    strangers" (``password is not None``) - but a trusted device (stage
+    8Б) connects with no password at all, which left the button disabled
+    exactly when it was needed most (no way for the host to end a trusted
+    session without exiting the whole app). The two questions are
+    independent: "accepting strangers" genuinely is about the password,
+    but "is there a live session to stop" is about ``current_status``.
+    """
+    return password is not None or status in ("connected", "connected_trusted")
+
+
 class HostScreen(QWidget):
     # Just navigation now - the session keeps running (see class docstring).
     back_requested = Signal()
@@ -123,7 +137,9 @@ class HostScreen(QWidget):
         self._start_button.setEnabled(not accepting)
         self._allow_control_checkbox.setEnabled(accepting)
         self._require_confirmation_checkbox.setEnabled(accepting)
-        self._stop_button.setEnabled(accepting)
+        self._stop_button.setEnabled(
+            _stop_button_enabled(self._host_session.password, self._host_session.current_status[0])
+        )
 
     def _start(self) -> None:
         if self._host_session.password is not None:

@@ -15,6 +15,7 @@ def run_benchmark(seconds: float) -> None:
     print(f"Using backend: {type(backend).__name__}")
 
     frame_count = 0
+    duplicate_count = 0
     worst_gap = 0.0
     start = time.perf_counter()
     last_frame_time = start
@@ -22,8 +23,10 @@ def run_benchmark(seconds: float) -> None:
 
     with backend:
         while (now := time.perf_counter()) < deadline:
-            backend.get_frame()
+            _, is_duplicate = backend.get_frame()
             frame_count += 1
+            if is_duplicate:
+                duplicate_count += 1
             gap = now - last_frame_time
             worst_gap = max(worst_gap, gap)
             last_frame_time = now
@@ -36,6 +39,7 @@ def run_benchmark(seconds: float) -> None:
     print(f"Elapsed: {elapsed:.2f}s")
     print(f"Average FPS: {avg_fps:.1f}")
     print(f"Worst-case (min) FPS: {min_fps:.1f}")
+    print(f"Кадров без изменений: {duplicate_count} из {frame_count}")
 
 
 def main() -> None:

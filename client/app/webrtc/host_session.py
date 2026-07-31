@@ -40,6 +40,7 @@ from app.input.base import InputInjector
 from app.input.factory import create_input_injector
 from app.session_password import generate_session_password
 from app.trust import TrustStore
+from app.webrtc.codec_tuning import apply_codec_tuning, log_and_get_pair_type, set_bitrate_ceiling
 from app.webrtc.ice_config import build_rtc_configuration
 from app.webrtc.password_lockout import PasswordLockout
 from app.webrtc.signaling import RegistrationRejected, SignalingClient
@@ -291,6 +292,11 @@ class HostSession:
         signaling`` checks below detect "we were shut down concurrently"
         and bail out quietly instead of touching stale state.
         """
+        # Project plan, stage 9В: applied once per process, before the
+        # first offer could possibly arrive - see codec_tuning.py's module
+        # docstring for why this is a monkeypatch and not aiortc config.
+        apply_codec_tuning()
+
         signaling = SignalingClient(self.server, self.device_id, self._identity.fingerprint())
         self._signaling = signaling
         signaling.on_disconnect = self._on_signaling_disconnect
@@ -933,6 +939,12 @@ class HostSession:
         self._verified = True
         if self._track is not None:
             self._track.verified = True
+        if self._pc is not None:
+            # Project plan, stage 9В: the "auth" channel only reaches this
+            # point once the underlying connection is actually usable, so
+            # the ICE pair is settled by now.
+            is_relay = log_and_get_pair_type(self._pc)
+            set_bitrate_ceiling(is_relay)
         self._set_status("connected_trusted" if via_trust else "connected", controller_id)
 
     async def _reject_trust_candidate(

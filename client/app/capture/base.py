@@ -1,9 +1,37 @@
 """Abstract screen capture backend interface."""
 
 from abc import ABC, abstractmethod
+from typing import NamedTuple
 
 import numpy as np
 import numpy.typing as npt
+
+
+class CapturedFrame(NamedTuple):
+    """One capture result (project plan, stage 9А).
+
+    ``frame`` must be a **C-contiguous** BGR ``(H, W, 3)`` ``uint8``
+    ndarray - not just BGR-shaped. ``app/webrtc/track.py``'s
+    ``ScreenShareTrack.recv()`` (project plan, stage 9Б) hands it straight
+    to ``av.VideoFrame.from_ndarray()`` with no ``cv2.cvtColor()`` call in
+    between any more; that call used to produce a contiguous copy as an
+    incidental side effect, so this is now a real contract, not a detail
+    an implementation can shortcut. A non-contiguous array here (e.g. a
+    channel-dropping slice like mss's BGRA->BGR) is a backend bug -
+    ``np.ascontiguousarray()`` before returning is the fix, see
+    ``MssCapture._capture_frame`` for why it's needed there and
+    ``DxcamCapture._capture_frame`` for why it isn't on that path.
+
+    ``is_duplicate=True`` means the screen hasn't changed since the last
+    capture and ``frame`` is that same previous frame handed back again -
+    not a fresh grab. Backends that can tell the difference cheaply
+    (dxcam, via the Desktop Duplication API) report it accurately;
+    backends that always take a fresh snapshot (mss) always report
+    ``False``.
+    """
+
+    frame: npt.NDArray[np.uint8]
+    is_duplicate: bool
 
 
 class CaptureClosedError(RuntimeError):
@@ -38,8 +66,12 @@ class ScreenCaptureBackend(ABC):
     def closed(self) -> bool:
         return self._closed
 
-    def get_frame(self) -> npt.NDArray[np.uint8]:
-        """Return the latest captured frame as a BGR ``np.ndarray`` (H, W, 3).
+    def get_frame(self) -> CapturedFrame:
+        """Return the latest captured frame as a C-contiguous BGR
+        ``np.ndarray`` (H, W, 3) - see :class:`CapturedFrame`'s docstring
+        for why contiguity is a real contract now, not incidental - plus
+        whether it's the same frame as the previous call (project plan,
+        stage 9А).
 
         Raises :class:`CaptureClosedError` if the backend is already closed,
         or becomes closed while a grab is in flight (see
@@ -50,7 +82,7 @@ class ScreenCaptureBackend(ABC):
         return self._capture_frame()
 
     @abstractmethod
-    def _capture_frame(self) -> npt.NDArray[np.uint8]:
+    def _capture_frame(self) -> CapturedFrame:
         """Perform one capture. Must return promptly and, if :meth:`close`
         races it, raise :class:`CaptureClosedError` rather than spinning or
         blocking forever."""

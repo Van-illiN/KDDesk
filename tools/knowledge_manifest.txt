@@ -61,6 +61,7 @@ client/app/input/windows_injector.py
 
 # --- client/app/webrtc: сигналинг-клиент, сессии, ICE, верификация ---
 client/app/webrtc/__init__.py
+client/app/webrtc/codec_tuning.py
 client/app/webrtc/controller_session.py
 client/app/webrtc/host_session.py
 client/app/webrtc/ice_config.py
@@ -75,11 +76,15 @@ client/app/webrtc/verification.py
 client/tests/conftest.py
 client/tests/test_async_bridge.py
 client/tests/test_autostart.py
+client/tests/test_capture_dxcam.py
+client/tests/test_capture_mss.py
+client/tests/test_codec_tuning.py
 client/tests/test_concurrent_connect_stop.py
 client/tests/test_config.py
 client/tests/test_connections_screen.py
 client/tests/test_dispatch_input_event.py
 client/tests/test_duplicate_device_id.py
+client/tests/test_host_screen_stop_button.py
 client/tests/test_identity.py
 client/tests/test_input_event_serialization.py
 client/tests/test_keyboard_hook.py
@@ -90,6 +95,8 @@ client/tests/test_reconnect_after_stop.py
 client/tests/test_reconnecting_controller_auth_failed.py
 client/tests/test_session_password.py
 client/tests/test_thumbnails.py
+client/tests/test_track.py
+client/tests/test_tray.py
 client/tests/test_trust.py
 client/tests/test_trusted_device_reconnect.py
 client/tests/test_trusted_reconnect_no_password.py
