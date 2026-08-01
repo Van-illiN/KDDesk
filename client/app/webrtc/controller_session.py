@@ -532,11 +532,20 @@ class ControllerSession:
             elif parsed.type == "granted" and not granted_received.done():
                 granted_received.set_result(None)
 
-        # The three quiet exits below stay quiet for the user (all of them are
-        # ordinary outcomes for an untrusted device - see this method's
-        # docstring), but they no longer leave the log unable to say which
-        # step of the exchange stopped (project plan, stage 9К). Turning any
-        # of them into a visible status is stage 9И's job, not this one's.
+        # All three exits below (including the InvalidStateError further
+        # down) log at debug so the log can always say which step of the
+        # exchange stopped (project plan, stage 9К). Only the
+        # InvalidStateError one is also promoted to a visible "failed" status
+        # (stage 9И "blind fix") - both TimeoutErrors here are deliberately
+        # left silent: they are the *routine* outcome for the common case of
+        # an untrusted device (see this method's docstring), racing against
+        # _run_auth's password prompt, which has no timeout of its own while
+        # waiting on the user. Surfacing "failed" from either timeout would
+        # yank an in-progress password dialog away on any login slower than
+        # _TRUST_TIMEOUT - a real regression, not a blind no-op-risk fix.
+        # 9И's actual repro (one-sided trust revocation hanging the
+        # controller) is not diagnosed or fixed here - it needs its own
+        # investigation once reproducible.
         try:
             challenge = await asyncio.wait_for(challenge_received, timeout=_TRUST_TIMEOUT)
         except TimeoutError:
@@ -558,7 +567,16 @@ class ControllerSession:
             trace_channel("->", "trust", outgoing, "response")
             self._trust_channel.send(outgoing)
         except InvalidStateError:
+            # Unlike the two TimeoutError exits below, this one is not a
+            # routine outcome of the password path racing ahead (project
+            # plan, stage 9И "blind fix") - the channel closing mid-handshake
+            # is unambiguously abnormal, so it's safe to surface without
+            # risking an in-progress password prompt being yanked away.
+            # Reuses the same "failed" status the host-initiated trust_failed
+            # control message already reports through (see
+            # on_control_message above) rather than inventing a new one.
             logger.debug("Trust: channel closed before the signed response could be sent.")
+            self._set_status("failed", "Доверие не подтверждено - подключитесь заново.")
             return
 
         try:
@@ -750,7 +768,18 @@ class ControllerSession:
         if self._subscription is not subscription:
             return
 
-        self._setup_peer_connection(build_rtc_configuration(subscription.ice_servers_payload))
+        # Session-start safety net (project plan, stage 9Н): refresh
+        # already-stale-or-nearly-so credentials before building the
+        # configuration the peer connection will use. Bounded and
+        # best-effort - see ensure_fresh_ice_servers's own docstring for why
+        # this must never block or fail the session. Reads self.hub's live
+        # payload, not subscription.ice_servers_payload - the latter is a
+        # snapshot frozen at subscribe() time (see SignalingSubscription's
+        # docstring) and would never see a refreshed payload land.
+        await self.hub.ensure_fresh_ice_servers()
+        if self._subscription is not subscription:
+            return
+        self._setup_peer_connection(build_rtc_configuration(self.hub.ice_servers_payload))
         assert self._pc is not None
         pc = self._pc
 

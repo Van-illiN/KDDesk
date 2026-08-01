@@ -67,6 +67,9 @@ class _FakeSignalingClient:
         # An empty list would make build_rtc_configuration fall back to
         # Google's STUN server, which a unit test must never reach out to.
         self.ice_servers_payload = IceServersPayload(servers=[])
+        # No TTL (project plan, stage 9Н) - ensure_fresh_ice_servers() must
+        # see this as "nothing to refresh" and stay a no-op.
+        self.ice_credentials_expire_at: float | None = None
         _FakeSignalingClient.created.append(self)
 
     async def connect(self) -> None:

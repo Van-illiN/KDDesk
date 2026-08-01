@@ -44,6 +44,9 @@ class _CountingSignalingClient:
         self.handlers: dict[MessageType, Any] = {}
         self.on_disconnect: Any = None
         self.ice_servers_payload = IceServersPayload(servers=[])
+        # No TTL (project plan, stage 9Н) - ensure_fresh_ice_servers() must
+        # see this as "nothing to refresh" and stay a no-op.
+        self.ice_credentials_expire_at: float | None = None
         _CountingSignalingClient.created.append(self)
 
     async def connect(self) -> None:

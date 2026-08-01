@@ -55,6 +55,13 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="KDDesk Signaling Server", lifespan=_lifespan)
 manager = ConnectionManager()
 offer_rate_limiter = OfferRateLimiter()
+# Re-issuance of ICE/TURN credentials over an already-open connection
+# (project plan, stage 9Н) - a client re-sends REGISTER instead of a fresh
+# connect. max_attempts=2, not 1: the client already coalesces concurrent
+# refresh requests into a single REGISTER, but a spare attempt is cheaper
+# than debugging a relay that silently never comes back up because a
+# legitimate retry got rate-limited.
+register_rate_limiter = OfferRateLimiter(max_attempts=2, window_seconds=60.0)
 settings = load_settings()
 
 _SERVER_SENDER_ID = "server"
@@ -70,6 +77,7 @@ def _ice_servers_for(device_id: str) -> IceServersPayload:
     variables are set at all.
     """
     servers = [IceServerEntry(urls=settings.stun_urls)] if settings.stun_urls else []
+    ttl_seconds = None
     if settings.turn_configured:
         creds = generate_turn_credentials(
             device_id, settings.turn_secret, settings.turn_ttl_seconds, settings.turn_urls
@@ -77,7 +85,19 @@ def _ice_servers_for(device_id: str) -> IceServersPayload:
         servers.append(
             IceServerEntry(urls=creds.urls, username=creds.username, credential=creds.credential)
         )
-    return IceServersPayload(servers=servers)
+        ttl_seconds = settings.turn_ttl_seconds
+    return IceServersPayload(servers=servers, ttl_seconds=ttl_seconds)
+
+
+async def _send_register_ack(websocket: WebSocket, device_id: str) -> None:
+    await websocket.send_text(
+        SignalingMessage(
+            type=MessageType.REGISTER,
+            sender_id=_SERVER_SENDER_ID,
+            target_id=device_id,
+            payload=_ice_servers_for(device_id).model_dump(),
+        ).model_dump_json()
+    )
 
 
 @app.get("/health")
@@ -109,14 +129,7 @@ async def websocket_endpoint(websocket: WebSocket, device_id: str) -> None:
         await websocket.close()
         return
 
-    await websocket.send_text(
-        SignalingMessage(
-            type=MessageType.REGISTER,
-            sender_id=_SERVER_SENDER_ID,
-            target_id=device_id,
-            payload=_ice_servers_for(device_id).model_dump(),
-        ).model_dump_json()
-    )
+    await _send_register_ack(websocket, device_id)
 
     try:
         while True:
@@ -137,6 +150,27 @@ async def websocket_endpoint(websocket: WebSocket, device_id: str) -> None:
             # The server is the source of truth for who sent a message, not
             # whatever the client happened to put in the envelope.
             message.sender_id = device_id
+
+            if message.type is MessageType.REGISTER:
+                # Re-issuance of ICE/TURN credentials over the already-open
+                # connection (project plan, stage 9Н) - not a fresh
+                # registration, so manager.register() is deliberately not
+                # called again here: this socket is already registered, and
+                # re-registering would run into the stage 8А fingerprint
+                # check against itself.
+                if not register_rate_limiter.allow(device_id, device_id):
+                    logger.warning(
+                        "Ignoring ICE credential re-issuance request from %s: rate limited",
+                        device_id,
+                    )
+                    continue
+                await _send_register_ack(websocket, device_id)
+                logger.info(
+                    "Reissued ICE credentials for %s (ttl_seconds=%s)",
+                    device_id,
+                    settings.turn_ttl_seconds if settings.turn_configured else None,
+                )
+                continue
 
             if message.target_id is None:
                 await manager.send_to(

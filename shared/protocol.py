@@ -76,19 +76,35 @@ class IceServerEntry(BaseModel):
 
 
 class IceServersPayload(BaseModel):
-    """Payload attached to the REGISTER ack (project plan, stage 7.0).
+    """Payload attached to a REGISTER ack (project plan, stage 7.0; ``ttl_seconds``
+    and re-issuance added stage 9Н).
 
-    Lists the ICE servers the newly-registered device should use when
-    building its ``RTCConfiguration`` - STUN is always present, TURN only
-    if the signaling server has ``KDDESK_TURN_URLS``/``KDDESK_TURN_SECRET``
-    configured (see signaling-server/app/config.py). Reusing REGISTER's
-    existing payload field instead of adding a new ``MessageType`` keeps
-    this a one-shot delivery tied to registration, which is all a client
-    needs - it only has to know the server's address, not track ICE config
-    changes over a connection's lifetime.
+    Lists the ICE servers the device should use when building its
+    ``RTCConfiguration`` - STUN is always present, TURN only if the signaling
+    server has ``KDDESK_TURN_URLS``/``KDDESK_TURN_SECRET`` configured (see
+    signaling-server/app/config.py).
+
+    TURN credentials are coturn ``use-auth-secret`` HMAC-SHA1 values with a
+    TTL (``KDDESK_TURN_TTL_SECONDS``, default 3600s) - they expire, and
+    before stage 9З the constant signaling-socket reconnects that were
+    themselves a bug (project plan, 9З) incidentally kept re-registering and
+    handing out fresh ones. Now that the signaling connection is stable for
+    hours, a process left running past the TTL keeps the *first* credentials
+    it was ever given, and TURN starts refusing relay sessions. ``ttl_seconds``
+    - the credentials' lifetime in seconds from the moment this payload is
+    received, ``None`` if TURN isn't configured or the server predates this
+    field - is what lets the client know when to ask again: not a fixed
+    one-shot delivery tied to registration, but reissuable by sending another
+    ``REGISTER`` over the same, already-open connection (no new
+    ``MessageType`` - see ``signaling-server/app/main.py``'s message loop).
+    A client that never re-registers still works exactly as before; a client
+    talking to an older server that never sends ``ttl_seconds`` simply never
+    asks again, and keeps using its original (eventually stale) credentials -
+    both directions stay compatible.
     """
 
     servers: list[IceServerEntry]
+    ttl_seconds: int | None = None
 
 
 class SDPPayload(BaseModel):

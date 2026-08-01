@@ -101,11 +101,13 @@ client/tests/test_reconnect_after_stop.py
 client/tests/test_reconnecting_controller_auth_failed.py
 client/tests/test_session_password.py
 client/tests/test_shared_signaling_routing.py
+client/tests/test_signaling_client_ice_refresh.py
 client/tests/test_signaling_hub.py
 client/tests/test_thumbnails.py
 client/tests/test_track.py
 client/tests/test_tray.py
 client/tests/test_trust.py
+client/tests/test_controller_trust_status.py
 client/tests/test_trusted_device_reconnect.py
 client/tests/test_trusted_reconnect_no_password.py
 client/tests/test_verification.py
@@ -122,6 +124,7 @@ signaling-server/app/turn_credentials.py
 
 # --- signaling-server/tests ---
 signaling-server/tests/test_connection_manager.py
+signaling-server/tests/test_main.py
 signaling-server/tests/test_rate_limiter.py
 signaling-server/tests/test_turn_credentials.py
 

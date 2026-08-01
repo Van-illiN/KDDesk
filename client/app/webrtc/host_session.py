@@ -362,6 +362,14 @@ class HostSession:
             return
         if self._subscription is not subscription:
             return
+        # Session-start safety net (project plan, stage 9Н): refresh
+        # already-stale-or-nearly-so credentials before building the
+        # configuration a peer connection will use. Bounded and best-effort -
+        # see ensure_fresh_ice_servers's own docstring for why this must
+        # never block or fail the session.
+        await self.hub.ensure_fresh_ice_servers()
+        if self._subscription is not subscription:
+            return
         self._ice_configuration = build_rtc_configuration(self.hub.ice_servers_payload)
         self._set_status("waiting", None)
 

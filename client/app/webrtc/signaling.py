@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Literal
 from urllib.parse import quote
@@ -71,9 +72,18 @@ class SignalingClient:
             self._url += f"?{PUBLIC_KEY_FINGERPRINT_QUERY_PARAM}={quote(public_key_fingerprint)}"
         self._device_id = device_id
         self._connection: websockets.ClientConnection | None = None
-        self._handlers: dict[MessageType, Handler] = {}
+        self._handlers: dict[MessageType, Handler] = {MessageType.REGISTER: self._on_register}
         self._listen_task: asyncio.Task[None] | None = None
         self._closing = False
+        # In-flight re-issuance request, if any (project plan, stage 9Н) - at
+        # most one REGISTER re-issuance outstanding at a time. Several
+        # callers (the background refresh timer and the session-start safety
+        # net, both on SignalingHub) can ask for a refresh at nearly the same
+        # moment; without coalescing that's two REGISTERs, and the second one
+        # gets silently cut by the server's rate limit while its caller waits
+        # out its own full timeout for nothing. A second caller instead waits
+        # on this same future.
+        self._pending_ice_refresh: asyncio.Future[None] | None = None
 
         # Called when the connection drops unexpectedly (network issue, the
         # server restarting, ...) - NOT when :meth:`close` is called for a
@@ -85,12 +95,28 @@ class SignalingClient:
         # stage 7.0) - None if the server sent no payload at all (an older
         # server, from before this stage) or a malformed one. See
         # app/webrtc/ice_config.py for how this becomes an RTCConfiguration,
-        # including the fallback for both of those cases.
+        # including the fallback for both of those cases. Refreshed in place
+        # by _on_register (project plan, stage 9Н) whenever a re-issuance
+        # ack arrives.
         self.ice_servers_payload: IceServersPayload | None = None
+
+        # Absolute monotonic deadline for ice_servers_payload (project plan,
+        # stage 9Н) - an absolute timestamp, not a remaining TTL, since a TTL
+        # doesn't shrink just from sitting in memory. None whenever
+        # ice_servers_payload is None or its ttl_seconds is None (no TURN, or
+        # an older server that never sends the field).
+        self.ice_credentials_expire_at: float | None = None
 
     def on(self, message_type: MessageType, handler: Handler) -> None:
         """Register ``handler`` to be awaited for every incoming message of this type."""
         self._handlers[message_type] = handler
+
+    def _update_ice_expiry(self) -> None:
+        payload = self.ice_servers_payload
+        if payload is not None and payload.ttl_seconds is not None:
+            self.ice_credentials_expire_at = time.monotonic() + payload.ttl_seconds
+        else:
+            self.ice_credentials_expire_at = None
 
     async def connect(self) -> None:
         self._connection = await websockets.connect(self._url)
@@ -112,6 +138,7 @@ class SignalingClient:
         if ack.payload is not None:
             try:
                 self.ice_servers_payload = IceServersPayload.model_validate(ack.payload)
+                self._update_ice_expiry()
             except ValidationError:
                 logger.warning("REGISTER ack had a malformed ICE servers payload, ignoring it.")
         logger.info(
@@ -163,11 +190,84 @@ class SignalingClient:
             raise
         finally:
             self._forget_as_live()
+            # An outstanding re-issuance request has no other way to learn
+            # the connection is gone (project plan, stage 9Н) - without this
+            # it would sit unresolved until request_ice_refresh's own
+            # timeout, rather than failing immediately. request_ice_refresh
+            # still frees _pending_ice_refresh itself in its own finally, so
+            # this only has to unblock whoever is waiting.
+            if self._pending_ice_refresh is not None and not self._pending_ice_refresh.done():
+                self._pending_ice_refresh.cancel()
             # Only fire for an *unexpected* drop - close() sets _closing
             # before cancelling this task, so a deliberate shutdown doesn't
             # also look like a disconnect to callers.
             if not self._closing and self.on_disconnect is not None:
                 self.on_disconnect()
+
+    async def _on_register(self, message: SignalingMessage) -> None:
+        """Handles a REGISTER ack arriving through _listen() rather than
+        connect()'s direct read (project plan, stage 9Н) - i.e. a response
+        to request_ice_refresh's re-issuance request over an already-open
+        connection. The very first ack is still read directly in connect(),
+        before _listen_task exists, so this only ever fires for a refresh.
+        """
+        if message.payload is None:
+            logger.warning("Reissued REGISTER ack had no payload, ignoring it.")
+            return
+        try:
+            self.ice_servers_payload = IceServersPayload.model_validate(message.payload)
+        except ValidationError:
+            logger.warning("Reissued REGISTER ack had a malformed ICE servers payload, ignoring")
+            return
+        self._update_ice_expiry()
+        if self._pending_ice_refresh is not None and not self._pending_ice_refresh.done():
+            self._pending_ice_refresh.set_result(None)
+
+    async def request_ice_refresh(self, timeout: float = 3.0) -> bool:
+        """Asks the server to reissue ICE/TURN credentials over the
+        already-open connection (project plan, stage 9Н) - a second
+        REGISTER, answered the same way as the first. Returns whether a
+        fresh payload arrived within ``timeout``; on failure
+        ``ice_servers_payload`` is left untouched, since stale credentials
+        still work for STUN/direct P2P and are strictly better than none.
+
+        Coalesced: if a request is already in flight, this waits on it
+        instead of sending a second REGISTER (see ``_pending_ice_refresh``).
+        """
+        if self._connection is None or self._closing:
+            return False
+
+        pending = self._pending_ice_refresh
+        if pending is not None:
+            try:
+                await asyncio.wait_for(asyncio.shield(pending), timeout=timeout)
+                return True
+            except (TimeoutError, asyncio.CancelledError):
+                return False
+
+        future: asyncio.Future[None] = asyncio.get_event_loop().create_future()
+        self._pending_ice_refresh = future
+        try:
+            await self._send(SignalingMessage(type=MessageType.REGISTER, sender_id=self._device_id))
+        except (AssertionError, websockets.ConnectionClosed) as exc:
+            logger.warning("Could not request ICE credential refresh: %s", exc)
+            self._pending_ice_refresh = None
+            return False
+
+        try:
+            await asyncio.wait_for(future, timeout=timeout)
+            return True
+        except (TimeoutError, asyncio.CancelledError):
+            return False
+        finally:
+            # Frees the slot in every outcome, not just a lost connection -
+            # otherwise a plain timeout (rate-limited by the server, or the
+            # ack just never arrives) leaves _pending_ice_refresh pointing at
+            # a future nothing will ever resolve, and every later refresh
+            # attempt just waits on that same dead future forever instead of
+            # sending a new REGISTER (project plan, stage 9Н).
+            if self._pending_ice_refresh is future:
+                self._pending_ice_refresh = None
 
     async def _send(self, message: SignalingMessage) -> None:
         assert self._connection is not None, "call connect() first"

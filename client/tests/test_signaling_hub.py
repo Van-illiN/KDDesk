@@ -23,6 +23,10 @@ _DEVICE_ID = "hub-test-device"
 class _FakeClient:
     created: ClassVar[list["_FakeClient"]] = []
     fail_next_connect_with: ClassVar[Exception | None] = None
+    # Project plan, stage 9Н: what request_ice_refresh() should simulate
+    # returning next. None means "fails" (server unreachable/rate-limited);
+    # an IceServersPayload means "succeeds with this payload".
+    refresh_result: ClassVar[IceServersPayload | None] = None
 
     def __init__(self, server_url: str, device_id: str, *_args: Any, **_kwargs: Any) -> None:
         self.device_id = device_id
@@ -31,6 +35,8 @@ class _FakeClient:
         self.on_disconnect: Any = None
         self.closed = False
         self.ice_servers_payload = IceServersPayload(servers=[])
+        self.ice_credentials_expire_at: float | None = None
+        self.refresh_calls = 0
         _FakeClient.created.append(self)
 
     async def connect(self) -> None:
@@ -48,6 +54,13 @@ class _FakeClient:
     async def send_offer(self, target_id: str, sdp: str) -> None:
         self.sent.append((target_id, sdp))
 
+    async def request_ice_refresh(self, timeout: float = 3.0) -> bool:
+        self.refresh_calls += 1
+        if _FakeClient.refresh_result is None:
+            return False
+        self.ice_servers_payload = _FakeClient.refresh_result
+        return True
+
     def drop(self) -> None:
         """Simulate an unexpected disconnect, the way SignalingClient._listen
         does from its finally block."""
@@ -59,6 +72,7 @@ class _FakeClient:
 def _fake_client(monkeypatch: pytest.MonkeyPatch) -> None:
     _FakeClient.created.clear()
     _FakeClient.fail_next_connect_with = None
+    _FakeClient.refresh_result = None
     monkeypatch.setattr(hub_module, "SignalingClient", _FakeClient)
     monkeypatch.setattr(hub_module, "_RECONNECT_INITIAL_DELAY", 0.0)
 
@@ -297,5 +311,113 @@ def test_close_shuts_the_connection_and_drops_every_subscription() -> None:
 
         assert _FakeClient.created[0].closed
         assert not subscription.active
+
+    asyncio.run(scenario())
+
+
+# ---- ICE credential re-issuance (project plan, stage 9Н) -------------------
+
+
+def test_no_ice_refresh_task_when_the_server_sends_no_ttl() -> None:
+    """An older server (or TURN not configured) never sends ttl_seconds - the
+    background timer must not run at all, not fall back to a made-up TTL."""
+
+    async def scenario() -> None:
+        hub = _hub()
+        await hub.ensure_connected()
+        assert hub._ice_refresh_task is None
+
+    asyncio.run(scenario())
+
+
+def test_ice_refresh_task_runs_at_80_percent_of_ttl() -> None:
+    async def scenario() -> None:
+        hub = _hub()
+        await hub.ensure_connected()
+        client = _FakeClient.created[0]
+        client.ice_servers_payload = IceServersPayload(servers=[], ttl_seconds=1)
+        client.ice_credentials_expire_at = asyncio.get_event_loop().time() + 1
+        hub._restart_ice_refresh_task()
+
+        await asyncio.sleep(0.5)
+        assert client.refresh_calls == 0, "refreshed before 80% of the TTL elapsed"
+
+        await asyncio.sleep(0.6)
+        assert client.refresh_calls >= 1, "never refreshed by 80% of the TTL"
+
+        await hub.close()
+
+    asyncio.run(scenario())
+
+
+def test_close_cancels_the_ice_refresh_task() -> None:
+    async def scenario() -> None:
+        hub = _hub()
+        await hub.ensure_connected()
+        client = _FakeClient.created[0]
+        client.ice_servers_payload = IceServersPayload(servers=[], ttl_seconds=3600)
+        client.ice_credentials_expire_at = asyncio.get_event_loop().time() + 3600
+        hub._restart_ice_refresh_task()
+        task = hub._ice_refresh_task
+        assert task is not None and not task.done()
+
+        await hub.close()
+
+        assert task.done()
+
+    asyncio.run(scenario())
+
+
+def test_ensure_fresh_ice_servers_is_a_noop_when_credentials_are_still_fresh() -> None:
+    async def scenario() -> None:
+        hub = _hub()
+        await hub.ensure_connected()
+        client = _FakeClient.created[0]
+        client.ice_credentials_expire_at = asyncio.get_event_loop().time() + 3600
+
+        await hub.ensure_fresh_ice_servers()
+
+        assert client.refresh_calls == 0
+
+    asyncio.run(scenario())
+
+
+def test_ensure_fresh_ice_servers_refreshes_within_the_margin() -> None:
+    """Not just "already expired" - a session starting a few seconds before
+    the deadline must not gather ICE candidates against a credential that
+    dies mid-gather (see _ICE_REFRESH_MARGIN_SECONDS)."""
+
+    async def scenario() -> None:
+        hub = _hub()
+        await hub.ensure_connected()
+        client = _FakeClient.created[0]
+        client.ice_credentials_expire_at = asyncio.get_event_loop().time() + 30.0
+        fresh = IceServersPayload(servers=[], ttl_seconds=3600)
+        _FakeClient.refresh_result = fresh
+
+        await hub.ensure_fresh_ice_servers()
+
+        assert client.refresh_calls == 1
+        assert hub.ice_servers_payload is fresh
+
+    asyncio.run(scenario())
+
+
+def test_ensure_fresh_ice_servers_keeps_stale_credentials_on_failure() -> None:
+    """Stale credentials are still better than none - STUN/direct P2P don't
+    depend on them at all, so a failed refresh must not clear anything."""
+
+    async def scenario() -> None:
+        hub = _hub()
+        await hub.ensure_connected()
+        client = _FakeClient.created[0]
+        client.ice_credentials_expire_at = asyncio.get_event_loop().time() - 5.0
+        original = client.ice_servers_payload
+        _FakeClient.refresh_result = None  # simulates a failed refresh
+
+        await hub.ensure_fresh_ice_servers()
+
+        assert client.refresh_calls == 1
+        assert hub.ice_servers_payload is original
 
     asyncio.run(scenario())

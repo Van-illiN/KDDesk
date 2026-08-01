@@ -72,6 +72,7 @@ it does drop.
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Callable
 from typing import Literal
 
@@ -87,6 +88,14 @@ Role = Literal["host", "controller"]
 # Copied from HostSession, where this loop used to live.
 _RECONNECT_INITIAL_DELAY = 2.0
 _RECONNECT_MAX_DELAY = 30.0
+
+# Project plan, stage 9Н.
+_ICE_REFRESH_FRACTION = 0.8  # re-request at 80% of the credentials' TTL
+_ICE_REFRESH_RETRY_DELAY = 60.0  # after a failed background refresh
+_ICE_REFRESH_MARGIN_SECONDS = 60.0  # session-start safety net: refresh this
+# far ahead of expiry, not only once already expired - a session starting
+# seconds before the deadline would otherwise gather ICE candidates with a
+# credential that dies mid-gather.
 
 _ROLE_FOR_TYPE: dict[MessageType, Role] = {
     MessageType.OFFER: "host",
@@ -175,6 +184,11 @@ class SignalingHub:
         # Terminal once set (stage 8А) - holds the server's own message.
         self._rejected: str | None = None
         self.ice_servers_payload: IceServersPayload | None = None
+        # Background re-issuance timer (project plan, stage 9Н) - one per
+        # process, like the connection itself, not one per host/controller
+        # session; see the module docstring's "one process, one signaling
+        # connection" rule.
+        self._ice_refresh_task: asyncio.Task[None] | None = None
 
     # ---- connection ----------------------------------------------------
 
@@ -204,6 +218,66 @@ class SignalingHub:
             self._client = client
             self.ice_servers_payload = client.ice_servers_payload
             self._register_handlers()
+            self._restart_ice_refresh_task()
+
+    async def ensure_fresh_ice_servers(self, timeout: float = 3.0) -> None:
+        """Session-start safety net (project plan, stage 9Н): if the cached
+        ICE credentials are already within ``_ICE_REFRESH_MARGIN_SECONDS`` of
+        expiring - e.g. a session starting after the process sat in the tray
+        for over an hour, just ahead of the background timer's next tick -
+        request a synchronous re-issuance with a short timeout. Never raises
+        and never blocks longer than ``timeout``: stale credentials are
+        strictly better than none, since STUN/direct P2P don't depend on them
+        at all, so a signaling server that's briefly unreachable must not
+        block or fail the session over this.
+        """
+        client = self._client
+        if client is None or client.ice_credentials_expire_at is None:
+            return
+        if client.ice_credentials_expire_at - time.monotonic() >= _ICE_REFRESH_MARGIN_SECONDS:
+            return
+        if await client.request_ice_refresh(timeout=timeout):
+            self.ice_servers_payload = client.ice_servers_payload
+
+    def _restart_ice_refresh_task(self) -> None:
+        if self._ice_refresh_task is not None and not self._ice_refresh_task.done():
+            self._ice_refresh_task.cancel()
+        client = self._client
+        if client is None or client.ice_credentials_expire_at is None:
+            # No TTL - an older server, or TURN isn't configured. Don't
+            # invent one; just don't run the timer at all (project plan,
+            # stage 9Н).
+            self._ice_refresh_task = None
+            return
+        self._ice_refresh_task = asyncio.ensure_future(self._ice_refresh_loop())
+
+    async def _ice_refresh_loop(self) -> None:
+        """Background timer (project plan, stage 9Н): re-requests TURN
+        credentials at 80% of their TTL, for as long as the connection stays
+        up. One timer per process regardless of how many sessions (host,
+        controller) are attached, mirroring "one process, one signaling
+        connection" for ICE credential refresh.
+        """
+        while True:
+            client = self._client
+            if client is None or client.ice_servers_payload is None:
+                return
+            ttl_seconds = client.ice_servers_payload.ttl_seconds
+            if ttl_seconds is None:
+                return
+            await asyncio.sleep(ttl_seconds * _ICE_REFRESH_FRACTION)
+            client = self._client
+            if client is None:
+                return
+            if await client.request_ice_refresh(timeout=10.0):
+                self.ice_servers_payload = client.ice_servers_payload
+                logger.info("Refreshed ICE credentials in the background.")
+                continue
+            logger.warning(
+                "Background ICE credential refresh failed; retrying in %ss.",
+                _ICE_REFRESH_RETRY_DELAY,
+            )
+            await asyncio.sleep(_ICE_REFRESH_RETRY_DELAY)
 
     def _register_handlers(self) -> None:
         """Point every routable message type at :meth:`_dispatch`.
@@ -293,6 +367,9 @@ class SignalingHub:
             return
         self._reconnecting = True
         self._client = None
+        if self._ice_refresh_task is not None:
+            self._ice_refresh_task.cancel()
+            self._ice_refresh_task = None
         for subscription in list(self._subscriptions.values()):
             if subscription.on_signaling_lost is not None:
                 subscription.on_signaling_lost()
@@ -339,6 +416,7 @@ class SignalingHub:
             self._client = client
             self.ice_servers_payload = client.ice_servers_payload
             self._register_handlers()
+            self._restart_ice_refresh_task()
             self._reconnecting = False
             logger.info("Reconnected to the signaling server.")
             for subscription in list(self._subscriptions.values()):
@@ -350,6 +428,9 @@ class SignalingHub:
         self._rejected = message
         self._reconnecting = False
         self._client = None
+        if self._ice_refresh_task is not None:
+            self._ice_refresh_task.cancel()
+            self._ice_refresh_task = None
         logger.error("Signaling registration rejected, giving up: %s", message)
         for subscription in list(self._subscriptions.values()):
             if subscription.on_registration_rejected is not None:
@@ -363,6 +444,10 @@ class SignalingHub:
             self._reconnect_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reconnect_task
+        if self._ice_refresh_task is not None and not self._ice_refresh_task.done():
+            self._ice_refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._ice_refresh_task
         self._subscriptions.clear()
         if self._client is not None:
             await self._client.close()

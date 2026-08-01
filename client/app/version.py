@@ -5,4 +5,4 @@ must never drift from ``pyproject.toml``'s own ``version`` (enforced by
 ``tests/test_version.py``).
 """
 
-__version__: str = "1.5.1"
+__version__: str = "1.5.2"
