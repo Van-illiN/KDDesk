@@ -36,6 +36,7 @@ from protocol import (
 from pydantic import ValidationError
 
 from app.identity import DeviceIdentity
+from app.webrtc.channel_trace import trace_channel
 from app.webrtc.ice_config import build_rtc_configuration
 from app.webrtc.input_channel import InputChannel
 from app.webrtc.signaling import Handler, RegistrationRejected
@@ -357,11 +358,14 @@ class ControllerSession:
         @self._auth_channel.on("message")
         def on_message(message: str | bytes) -> None:
             if isinstance(message, bytes):
+                trace_channel("<-", "auth", message)
                 return
             try:
                 parsed = AuthMessage.model_validate_json(message)
             except ValidationError:
+                trace_channel("<-", "auth", message)
                 return
+            trace_channel("<-", "auth", message, parsed.type)
             if not received.done():
                 received.set_result(parsed)
 
@@ -409,7 +413,9 @@ class ControllerSession:
             received = asyncio.get_event_loop().create_future()
             own_hmac = build_auth_message("controller", derived_key, fp_host, fp_controller)
             try:
-                self._auth_channel.send(AuthMessage(type="hmac", hmac=own_hmac).model_dump_json())
+                outgoing = AuthMessage(type="hmac", hmac=own_hmac).model_dump_json()
+                trace_channel("->", "auth", outgoing, "hmac")
+                self._auth_channel.send(outgoing)
             except InvalidStateError:
                 if self._verified:
                     # The host isn't currently accepting password connections
@@ -512,20 +518,33 @@ class ControllerSession:
         @self._trust_channel.on("message")
         def on_message(message: str | bytes) -> None:
             if isinstance(message, bytes):
+                trace_channel("<-", "trust", message)
                 return
             try:
                 parsed = TrustMessage.model_validate_json(message)
             except ValidationError:
+                trace_channel("<-", "trust", message)
                 return
+            trace_channel("<-", "trust", message, parsed.type)
             if parsed.type == "challenge" and parsed.challenge is not None:
                 if not challenge_received.done():
                     challenge_received.set_result(parsed.challenge)
             elif parsed.type == "granted" and not granted_received.done():
                 granted_received.set_result(None)
 
+        # The three quiet exits below stay quiet for the user (all of them are
+        # ordinary outcomes for an untrusted device - see this method's
+        # docstring), but they no longer leave the log unable to say which
+        # step of the exchange stopped (project plan, stage 9К). Turning any
+        # of them into a visible status is stage 9И's job, not this one's.
         try:
             challenge = await asyncio.wait_for(challenge_received, timeout=_TRUST_TIMEOUT)
         except TimeoutError:
+            logger.debug(
+                "Trust: no challenge from the host within %.0fs - "
+                "leaving the outcome to the password path.",
+                _TRUST_TIMEOUT,
+            )
             return
 
         signed = trust_signed_bytes(challenge, fp_host, fp_controller)
@@ -535,13 +554,21 @@ class ControllerSession:
             signature=self._identity.sign(signed),
         )
         try:
-            self._trust_channel.send(response.model_dump_json())
+            outgoing = response.model_dump_json()
+            trace_channel("->", "trust", outgoing, "response")
+            self._trust_channel.send(outgoing)
         except InvalidStateError:
+            logger.debug("Trust: channel closed before the signed response could be sent.")
             return
 
         try:
             await asyncio.wait_for(granted_received, timeout=_TRUST_TIMEOUT)
         except TimeoutError:
+            logger.debug(
+                "Trust: response sent but no 'granted' within %.0fs - "
+                "the host does not (or no longer) trusts this device.",
+                _TRUST_TIMEOUT,
+            )
             return
 
         logger.info("Trusted-device verification succeeded.")

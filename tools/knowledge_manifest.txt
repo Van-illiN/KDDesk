@@ -61,6 +61,7 @@ client/app/input/windows_injector.py
 
 # --- client/app/webrtc: сигналинг-клиент, сессии, ICE, верификация ---
 client/app/webrtc/__init__.py
+client/app/webrtc/channel_trace.py
 client/app/webrtc/codec_tuning.py
 client/app/webrtc/controller_session.py
 client/app/webrtc/host_session.py
@@ -92,6 +93,7 @@ client/tests/test_host_screen_stop_button.py
 client/tests/test_identity.py
 client/tests/test_input_event_serialization.py
 client/tests/test_keyboard_hook.py
+client/tests/test_logging_config.py
 client/tests/test_password_dialog.py
 client/tests/test_password_flow.py
 client/tests/test_password_lockout.py

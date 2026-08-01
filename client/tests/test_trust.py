@@ -5,7 +5,10 @@ All tests use tmp_path via TrustStore(directory=...) - never the real
 """
 
 import json
+import logging
 from pathlib import Path
+
+import pytest
 
 from app.trust import TrustStore
 
@@ -18,7 +21,7 @@ def test_unknown_device_has_no_record(tmp_path: Path) -> None:
 
 def test_first_session_creates_an_untrusted_record(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
 
     record = store.find("device-1")
     assert record is not None
@@ -30,8 +33,8 @@ def test_first_session_creates_an_untrusted_record(tmp_path: Path) -> None:
 
 def test_set_trusted_promotes_a_known_device(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.set_trusted("device-1", True)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
 
     assert store.is_trusted("device-1", "fingerprint-a")
     assert not store.is_trusted("device-1", "fingerprint-b")  # different key, same ID
@@ -39,17 +42,17 @@ def test_set_trusted_promotes_a_known_device(tmp_path: Path) -> None:
 
 def test_set_trusted_on_unknown_device_is_a_no_op(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.set_trusted("never-seen", True)
+    store.set_trusted("never-seen", True, source="test")
     assert store.find("never-seen") is None
 
 
 def test_repeat_session_with_same_fingerprint_updates_last_seen(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
     first = store.find("device-1")
     assert first is not None
 
-    store.record_successful_session("device-1", "fingerprint-a")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
     second = store.find("device-1")
     assert second is not None
     assert second.first_seen == first.first_seen
@@ -58,11 +61,11 @@ def test_repeat_session_with_same_fingerprint_updates_last_seen(tmp_path: Path) 
 
 def test_repeat_session_with_different_fingerprint_downgrades_trust(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.set_trusted("device-1", True)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
     assert store.is_trusted("device-1", "fingerprint-a")
 
-    store.record_successful_session("device-1", "fingerprint-b")
+    store.record_successful_session("device-1", "fingerprint-b", source="test")
 
     record = store.find("device-1")
     assert record is not None
@@ -73,12 +76,12 @@ def test_repeat_session_with_different_fingerprint_downgrades_trust(tmp_path: Pa
 
 def test_flag_key_changed_downgrades_without_counting_as_a_session(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.set_trusted("device-1", True)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
     before = store.find("device-1")
     assert before is not None
 
-    store.flag_key_changed("device-1", "fingerprint-b")
+    store.flag_key_changed("device-1", "fingerprint-b", source="test")
 
     after = store.find("device-1")
     assert after is not None
@@ -90,11 +93,12 @@ def test_flag_key_changed_downgrades_without_counting_as_a_session(tmp_path: Pat
 
 def test_set_trusted_clears_the_key_changed_warning(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.set_trusted("device-1", True)
-    store.record_successful_session("device-1", "fingerprint-b")  # triggers the warning
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
+    # Triggers the warning.
+    store.record_successful_session("device-1", "fingerprint-b", source="test")
 
-    store.set_trusted("device-1", True)  # human resolved it
+    store.set_trusted("device-1", True, source="test")  # human resolved it
 
     record = store.find("device-1")
     assert record is not None
@@ -104,9 +108,9 @@ def test_set_trusted_clears_the_key_changed_warning(tmp_path: Path) -> None:
 
 def test_all_records_survives_a_reload(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.record_successful_session("device-2", "fingerprint-b")
-    store.set_trusted("device-2", True)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.record_successful_session("device-2", "fingerprint-b", source="test")
+    store.set_trusted("device-2", True, source="test")
 
     reloaded = TrustStore(tmp_path)
     ids = {r.device_id: r for r in reloaded.all_records()}
@@ -117,7 +121,7 @@ def test_all_records_survives_a_reload(tmp_path: Path) -> None:
 
 def test_format_version_is_written(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
 
     data = json.loads((tmp_path / "trusted_devices.json").read_text(encoding="utf-8"))
     # Bumped to 2 in stage 8Е.3 (the "direction" field) - see
@@ -128,7 +132,7 @@ def test_format_version_is_written(tmp_path: Path) -> None:
 
 def test_unknown_fields_are_ignored(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
 
     path = tmp_path / "trusted_devices.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -204,8 +208,8 @@ def test_record_outgoing_session_creates_and_updates_separately_from_incoming(
     tmp_path: Path,
 ) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.record_outgoing_session("device-1")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.record_outgoing_session("device-1", source="test")
 
     records = {r.direction: r for r in store.all_records() if r.device_id == "device-1"}
     assert set(records) == {"incoming", "outgoing"}
@@ -214,7 +218,7 @@ def test_record_outgoing_session_creates_and_updates_separately_from_incoming(
     assert records["outgoing"].trusted is False
 
     outgoing_first = records["outgoing"]
-    store.record_outgoing_session("device-1")
+    store.record_outgoing_session("device-1", source="test")
     outgoing_second = next(
         r for r in store.all_records() if r.device_id == "device-1" and r.direction == "outgoing"
     )
@@ -223,10 +227,10 @@ def test_record_outgoing_session_creates_and_updates_separately_from_incoming(
 
 def test_forget_removes_only_the_given_direction(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.record_outgoing_session("device-1")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.record_outgoing_session("device-1", source="test")
 
-    store.forget("device-1", "incoming")
+    store.forget("device-1", "incoming", source="test")
 
     remaining = [r for r in store.all_records() if r.device_id == "device-1"]
     assert len(remaining) == 1
@@ -235,22 +239,120 @@ def test_forget_removes_only_the_given_direction(tmp_path: Path) -> None:
 
 def test_forget_of_trusted_incoming_record_revokes_trust(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.set_trusted("device-1", True)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
     assert store.is_trusted("device-1", "fingerprint-a")
 
-    store.forget("device-1", "incoming")
+    store.forget("device-1", "incoming", source="test")
 
     assert store.find("device-1") is None
     assert not store.is_trusted("device-1", "fingerprint-a")
 
     # A fresh connection afterward creates a brand new, untrusted record -
     # deletion doesn't leave anything behind for trust to resurrect from.
-    store.record_successful_session("device-1", "fingerprint-a")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
     assert not store.is_trusted("device-1", "fingerprint-a")
 
 
 def test_forget_of_unknown_record_is_a_no_op(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.forget("never-seen", "incoming")  # must not raise
+    store.forget("never-seen", "incoming", source="test")  # must not raise
     assert store.all_records() == []
+
+
+# --- Logging of trust changes (project plan, stage 9К) ---------------------
+#
+# Trust changes used to happen entirely silently: the stage 9И incident (a
+# device whose tile had been deleted could no longer connect, and the host
+# logged two "wrong password" lines) had to be reconstructed from the user's
+# memory because nothing recorded what the store actually did or why. One
+# INFO line per mutation, naming the device and who asked for the change, is
+# what makes that reconstructible from a log instead.
+
+
+def _trust_log(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "app.trust"]
+
+
+def test_record_successful_session_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = TrustStore(tmp_path)
+    with caplog.at_level(logging.INFO, logger="app.trust"):
+        store.record_successful_session("device-1", "fingerprint-a", source="handshake:session-ok")
+
+    (line,) = _trust_log(caplog)
+    assert "device-1" in line
+    assert "source=handshake:session-ok" in line
+
+
+def test_record_outgoing_session_is_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = TrustStore(tmp_path)
+    with caplog.at_level(logging.INFO, logger="app.trust"):
+        store.record_outgoing_session("device-2", source="viewer:outgoing-session")
+
+    (line,) = _trust_log(caplog)
+    assert "device-2" in line
+    assert "source=viewer:outgoing-session" in line
+
+
+def test_flag_key_changed_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    store = TrustStore(tmp_path)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
+
+    with caplog.at_level(logging.INFO, logger="app.trust"):
+        store.flag_key_changed("device-1", "fingerprint-b", source="handshake:key-changed")
+
+    (line,) = _trust_log(caplog)
+    assert "device-1" in line
+    assert "source=handshake:key-changed" in line
+    # The transition itself, not just the end state - "was it trusted a
+    # moment ago?" is the question a trust incident turns on.
+    assert "trusted: True -> False" in line
+
+
+def test_set_trusted_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    store = TrustStore(tmp_path)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+
+    with caplog.at_level(logging.INFO, logger="app.trust"):
+        store.set_trusted("device-1", True, source="ui:trust-toggle")
+
+    (line,) = _trust_log(caplog)
+    assert "device-1" in line
+    assert "source=ui:trust-toggle" in line
+    assert "trusted: False -> True" in line
+
+
+def test_forget_is_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """For an incoming record this line *is* the record of trust being
+    revoked - the exact event at the centre of the 9И incident."""
+    store = TrustStore(tmp_path)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
+
+    with caplog.at_level(logging.INFO, logger="app.trust"):
+        store.forget("device-1", "incoming", source="ui:tile-delete")
+
+    (line,) = _trust_log(caplog)
+    assert "device-1" in line
+    assert "source=ui:tile-delete" in line
+    assert "trusted=True" in line  # what was thrown away
+
+
+def test_fingerprints_are_logged_truncated(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Full fingerprints add nothing to diagnosis and make lines unreadable."""
+    long_fingerprint = "a" * 64
+    store = TrustStore(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger="app.trust"):
+        store.record_successful_session("device-1", long_fingerprint, source="test")
+
+    (line,) = _trust_log(caplog)
+    assert long_fingerprint not in line
+    assert "a" * 16 in line

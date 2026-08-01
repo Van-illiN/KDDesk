@@ -16,8 +16,8 @@ from app.trust import TrustStore
 
 def test_forget_incoming_trusted_record_revokes_trust(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.set_trusted("device-1", True)
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.set_trusted("device-1", True, source="test")
     record = store.find("device-1")
     assert record is not None
 
@@ -29,7 +29,7 @@ def test_forget_incoming_trusted_record_revokes_trust(tmp_path: Path) -> None:
 
 def test_forget_outgoing_record_deletes_its_thumbnail(tmp_path: Path) -> None:
     store = TrustStore(tmp_path)
-    store.record_outgoing_session("device-2")
+    store.record_outgoing_session("device-2", source="test")
     frame = np.zeros((10, 10, 3), dtype=np.uint8)
     save_thumbnail("device-2", frame, tmp_path)
     assert thumbnail_path("device-2", tmp_path).exists()
@@ -45,8 +45,8 @@ def test_forget_incoming_record_does_not_touch_an_outgoing_thumbnail(tmp_path: P
     """Deleting an incoming record must not reach for a thumbnail file at
     all - only outgoing entries ever have one."""
     store = TrustStore(tmp_path)
-    store.record_successful_session("device-1", "fingerprint-a")
-    store.record_outgoing_session("device-1")
+    store.record_successful_session("device-1", "fingerprint-a", source="test")
+    store.record_outgoing_session("device-1", source="test")
     frame = np.zeros((10, 10, 3), dtype=np.uint8)
     save_thumbnail("device-1", frame, tmp_path)
 

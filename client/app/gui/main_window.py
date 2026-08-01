@@ -279,7 +279,9 @@ class MainWindow(QWidget):
         # needed here; see client/tests/test_password_flow.py's
         # test_failed_controller_auth_never_reaches_on_track for the
         # regression test that pins this down.
-        self._trust_store.record_outgoing_session(session.target_id)
+        self._trust_store.record_outgoing_session(
+            session.target_id, source="viewer:outgoing-session"
+        )
         self._active_outgoing_device_id = session.target_id
         viewer.start_consuming(track)
         viewer.show()

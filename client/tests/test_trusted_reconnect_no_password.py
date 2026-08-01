@@ -80,7 +80,7 @@ async def _run_scenario(url: str, tmp_path: Path, *, controller_password: str | 
     await host.stop_session()
     await asyncio.sleep(0.5)  # let capture-backend teardown settle
 
-    trust_store.set_trusted(controller.device_id, True)
+    trust_store.set_trusted(controller.device_id, True, source="test")
 
     # The scenario under test: "Начать" was never (re-)clicked for this
     # trusted reconnect - no password configured, no one to answer a popup

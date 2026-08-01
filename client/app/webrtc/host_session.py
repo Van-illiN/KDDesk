@@ -39,7 +39,8 @@ from app.identity import DeviceIdentity, verify_signature
 from app.input.base import InputInjector
 from app.input.factory import create_input_injector
 from app.session_password import generate_session_password
-from app.trust import TrustStore
+from app.trust import TrustStore, short_fingerprint
+from app.webrtc.channel_trace import trace_channel
 from app.webrtc.codec_tuning import apply_codec_tuning, log_and_get_pair_type, set_bitrate_ceiling
 from app.webrtc.ice_config import build_rtc_configuration
 from app.webrtc.password_lockout import PasswordLockout
@@ -486,6 +487,38 @@ class HostSession:
         is_trust_candidate = trust_record is not None and trust_record.trusted
         self._is_trust_candidate = is_trust_candidate
 
+        # Project plan, stage 9И/9К: the *inputs* to this decision, not just
+        # its outcome. `is_trust_candidate` is computed once here and read
+        # for the rest of the session (_run_auth decides whether to ask for a
+        # password at all; _run_trust_check decides whether a failed
+        # signature means outright rejection), so a session that behaves
+        # inexplicably almost always traces back to what this line saw.
+        # Until now only the outcome was logged, which is exactly why the 9И
+        # incident could be neither confirmed nor ruled out - in particular
+        # the hypothesis that a "Удалить" click and an incoming offer raced,
+        # leaving this reading a record that was about to disappear.
+        locked_out = not is_trust_candidate and self._password_lockout.is_locked_out(controller_id)
+        if is_trust_candidate:
+            decision = "trust candidate"
+        elif locked_out:
+            decision = "stranger, locked out"
+        else:
+            decision = "stranger"
+        logger.info(
+            "Offer from %s: trust record %s -> %s",
+            controller_id,
+            (
+                "not found"
+                if trust_record is None
+                else (
+                    f"found (trusted={trust_record.trusted}, "
+                    f"key_changed_warning={trust_record.key_changed_warning}, "
+                    f"fingerprint={short_fingerprint(trust_record.public_key_fingerprint)})"
+                )
+            ),
+            decision,
+        )
+
         if not is_trust_candidate:
             # Project plan, stage 8Е: a device_id that already burned
             # through _MAX_PASSWORD_ATTEMPTS wrong guesses this recently
@@ -766,22 +799,25 @@ class HostSession:
             @channel.on("message")
             def on_message(message: str | bytes) -> None:
                 if isinstance(message, bytes):
+                    trace_channel("<-", "auth", message)
                     return
                 try:
                     parsed = AuthMessage.model_validate_json(message)
                 except ValidationError:
+                    trace_channel("<-", "auth", message)
                     return
+                trace_channel("<-", "auth", message, parsed.type)
                 if parsed.type == "hmac" and not received.done():
                     received.set_result(parsed)
 
             attempts_remaining = _MAX_PASSWORD_ATTEMPTS
             while True:
                 try:
-                    channel.send(
-                        AuthMessage(
-                            type="password_required", attempts_remaining=attempts_remaining
-                        ).model_dump_json()
-                    )
+                    outgoing = AuthMessage(
+                        type="password_required", attempts_remaining=attempts_remaining
+                    ).model_dump_json()
+                    trace_channel("->", "auth", outgoing, "password_required")
+                    channel.send(outgoing)
                 except InvalidStateError:
                     logger.debug("Auth channel closed before the handshake could start.")
                     return
@@ -789,7 +825,15 @@ class HostSession:
                 try:
                     attempt = await asyncio.wait_for(received, timeout=_PASSWORD_PROMPT_TIMEOUT)
                 except TimeoutError:
-                    logger.warning("%s never responded with a password attempt.", controller_id)
+                    # Project plan, stage 9К: the "[password]"/"[trust]" tags
+                    # exist because the two channels' failures read
+                    # identically in a log, and the 9И incident turned on
+                    # knowing which of them actually fired. The counters were
+                    # always separate (_reject_trust_candidate never touches
+                    # _password_lockout) - only the text was ambiguous.
+                    logger.warning(
+                        "[password] %s never responded with a password attempt.", controller_id
+                    )
                     await self._close_pc_after_auth_failure(pc)
                     return
 
@@ -798,7 +842,9 @@ class HostSession:
                 ):
                     own_hmac = build_auth_message("host", derived_key, fp_host, fp_controller)
                     with contextlib.suppress(InvalidStateError):
-                        channel.send(AuthMessage(type="hmac", hmac=own_hmac).model_dump_json())
+                        outgoing = AuthMessage(type="hmac", hmac=own_hmac).model_dump_json()
+                        trace_channel("->", "auth", outgoing, "hmac")
+                        channel.send(outgoing)
                     logger.info("E2EE verification with %s succeeded.", controller_id)
                     self._resolve_auth_outcome(True)
                     self._mark_verified(controller_id)
@@ -807,7 +853,7 @@ class HostSession:
                 attempts_remaining -= 1
                 if attempts_remaining <= 0:
                     logger.warning(
-                        "E2EE verification with %s failed (wrong password) - "
+                        "[password] E2EE verification with %s failed (wrong password) - "
                         "attempts exhausted, locking out.",
                         controller_id,
                     )
@@ -824,7 +870,8 @@ class HostSession:
                     return
 
                 logger.warning(
-                    "E2EE verification with %s failed (wrong password), %d attempt(s) remaining.",
+                    "[password] E2EE verification with %s failed (wrong password), "
+                    "%d attempt(s) remaining.",
                     controller_id,
                     attempts_remaining,
                 )
@@ -866,7 +913,9 @@ class HostSession:
 
         challenge = secrets.token_hex(16)
         try:
-            channel.send(TrustMessage(type="challenge", challenge=challenge).model_dump_json())
+            outgoing = TrustMessage(type="challenge", challenge=challenge).model_dump_json()
+            trace_channel("->", "trust", outgoing, "challenge")
+            channel.send(outgoing)
         except InvalidStateError:
             return
 
@@ -875,11 +924,14 @@ class HostSession:
         @channel.on("message")
         def on_message(message: str | bytes) -> None:
             if isinstance(message, bytes):
+                trace_channel("<-", "trust", message)
                 return
             try:
                 parsed = TrustMessage.model_validate_json(message)
             except ValidationError:
+                trace_channel("<-", "trust", message)
                 return
+            trace_channel("<-", "trust", message, parsed.type)
             if parsed.type == "response" and not received.done():
                 received.set_result(parsed)
 
@@ -919,7 +971,9 @@ class HostSession:
             logger.warning(
                 "Trusted device %s presented a different key - downgrading trust.", controller_id
             )
-            self._trust_store.flag_key_changed(controller_id, fingerprint)
+            self._trust_store.flag_key_changed(
+                controller_id, fingerprint, source="handshake:key-changed"
+            )
             if self._is_trust_candidate:
                 await self._reject_trust_candidate(controller_id, pc, "device key changed")
             return
@@ -931,10 +985,14 @@ class HostSession:
             # access right now, exactly as before stage 8Ж (this branch was
             # never the buggy one - see the "not trusted" branch below for
             # what stage 8Ж actually fixed).
-            self._trust_store.record_successful_session(controller_id, fingerprint)
+            self._trust_store.record_successful_session(
+                controller_id, fingerprint, source="handshake:session-ok"
+            )
             logger.info("Trusted-device verification succeeded for %s.", controller_id)
             with contextlib.suppress(InvalidStateError):
-                channel.send(TrustMessage(type="granted").model_dump_json())
+                outgoing = TrustMessage(type="granted").model_dump_json()
+                trace_channel("->", "trust", outgoing, "granted")
+                channel.send(outgoing)
             self._mark_verified(controller_id, via_trust=True)
             return
 
@@ -970,7 +1028,9 @@ class HostSession:
             )
             return
         if auth_succeeded:
-            self._trust_store.record_successful_session(controller_id, fingerprint)
+            self._trust_store.record_successful_session(
+                controller_id, fingerprint, source="handshake:session-ok"
+            )
 
     def _mark_verified(self, controller_id: str, *, via_trust: bool = False) -> None:
         """Shared success path for both the password (``_run_auth``) and
@@ -1032,7 +1092,16 @@ class HostSession:
         """
         if self._pc is not pc:
             return  # stale - a newer offer already replaced this attempt
-        logger.warning("Rejecting trust-candidate %s: %s", controller_id, reason)
+        # "[trust]" and the explicit reason (project plan, stage 9К): this and
+        # the password failures above used to be indistinguishable at a glance,
+        # and the reason string was already being passed in - it just never
+        # reached the log.
+        logger.warning(
+            "[trust] Rejecting trust-candidate %s: %s (password attempts untouched - "
+            "the trust challenge and the password lockout are separate counters)",
+            controller_id,
+            reason,
+        )
         if self._control_channel is not None and self._control_channel.readyState == "open":
             with contextlib.suppress(InvalidStateError):
                 self._control_channel.send(

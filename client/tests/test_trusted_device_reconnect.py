@@ -91,7 +91,7 @@ async def _run_trusted_reconnect_scenario(url: str, tmp_path: Path) -> None:
 
     # The explicit human action that grants trust (project plan, stage 8Б -
     # nothing does this automatically just because a password check passed).
-    trust_store.set_trusted(controller.device_id, True)
+    trust_store.set_trusted(controller.device_id, True, source="test")
 
     # Second connection: same identities, but no on_connect_request handler
     # at all this time - if it fell through to the ordinary stranger/popup

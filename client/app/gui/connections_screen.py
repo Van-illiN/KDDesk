@@ -41,7 +41,7 @@ def _forget_connection(
     testable without a ``QApplication``; ``thumbnails_directory`` exists
     only for that - real calls never pass it.
     """
-    trust_store.forget(record.device_id, record.direction)
+    trust_store.forget(record.device_id, record.direction, source="ui:tile-delete")
     if record.direction == "outgoing":
         delete_thumbnail(record.device_id, thumbnails_directory)
 
@@ -123,7 +123,7 @@ class ConnectionsScreen(QWidget):
         return tile
 
     def _on_trust_toggled(self, device_id: str, checked: bool) -> None:
-        self._trust_store.set_trusted(device_id, checked)
+        self._trust_store.set_trusted(device_id, checked, source="ui:trust-toggle")
         self.reload()  # refreshes the key_changed_warning mark, if any
 
     def _on_delete_requested(self, record: TrustRecord) -> None:

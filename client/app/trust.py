@@ -19,6 +19,29 @@ to ("outgoing") and once as something that connected to *me* ("incoming"),
 independently: the two carry different meaning (an outgoing entry has a
 screenshot, an incoming one has the trust toggle) and must be deletable one
 without the other.
+
+Every method that changes a record logs one INFO line with the device, the
+direction, each changed field as ``old -> new`` and a ``source`` (project
+plan, stage 9К). Before this, trust changes were completely invisible: the
+stage 9И incident had to be reconstructed from the user's memory rather than
+from a log, and the central question - whether the host still considered a
+device trusted at the moment an offer arrived - could not be answered at all.
+
+``source`` is a required keyword argument passed in by the caller, and is
+deliberately *not* guessed from inside this module by walking the call stack:
+the caller knows exactly which user action or protocol step it is, a stack
+walk only approximates it, and the value has to stay readable in a log years
+from now. Accepted values:
+
+``ui:tile-delete``      the "Подключения" screen's delete button
+``ui:trust-toggle``     the "Подключения" screen's trust switch
+``handshake:key-changed``  a claimed-trusted device presented a different key
+``handshake:session-ok``   a session completed verification
+``viewer:outgoing-session``  the controller recorded a connection it made
+
+Fingerprints are logged truncated (:func:`short_fingerprint`) - the full
+value adds nothing to diagnosis and makes the lines unreadable. Private keys
+never reach this module at all.
 """
 
 import logging
@@ -34,6 +57,51 @@ from app.paths import kddesk_data_dir
 logger = logging.getLogger(__name__)
 
 Direction = Literal["incoming", "outgoing"]
+
+# Project plan, stage 9К - see the module docstring for the accepted values.
+# Typed as a plain str rather than a Literal on purpose: a new call site
+# should be able to name itself without editing this module, and a value that
+# only ever appears in a log line has nothing to gain from static checking.
+Source = str
+
+_FINGERPRINT_LOG_CHARS = 16
+
+
+def short_fingerprint(fingerprint: str) -> str:
+    """Fingerprints are long and only their prefix is ever compared by eye."""
+    if not fingerprint:
+        return "<none>"
+    if len(fingerprint) <= _FINGERPRINT_LOG_CHARS:
+        return fingerprint
+    return f"{fingerprint[:_FINGERPRINT_LOG_CHARS]}…"
+
+
+def _changes(before: "TrustRecord | None", after: "TrustRecord") -> str:
+    """The changed fields as ``name: old -> new``, for one log line.
+
+    Only what actually moved, so a routine last_seen refresh doesn't look
+    like a trust change at a glance.
+    """
+    if before is None:
+        return (
+            f"created (trusted={after.trusted}, "
+            f"fingerprint={short_fingerprint(after.public_key_fingerprint)}, "
+            f"key_changed_warning={after.key_changed_warning})"
+        )
+    parts = []
+    if before.trusted != after.trusted:
+        parts.append(f"trusted: {before.trusted} -> {after.trusted}")
+    if before.public_key_fingerprint != after.public_key_fingerprint:
+        parts.append(
+            f"fingerprint: {short_fingerprint(before.public_key_fingerprint)} -> "
+            f"{short_fingerprint(after.public_key_fingerprint)}"
+        )
+    if before.key_changed_warning != after.key_changed_warning:
+        parts.append(
+            f"key_changed_warning: {before.key_changed_warning} -> {after.key_changed_warning}"
+        )
+    return ", ".join(parts) if parts else "no field changes (last_seen refreshed)"
+
 
 _FORMAT_VERSION = 2
 # Format 1 predates the "direction" field - every record in a v1 file is, by
@@ -145,7 +213,9 @@ class TrustStore:
             and record.public_key_fingerprint == public_key_fingerprint
         )
 
-    def record_successful_session(self, device_id: str, public_key_fingerprint: str) -> None:
+    def record_successful_session(
+        self, device_id: str, public_key_fingerprint: str, *, source: Source
+    ) -> None:
         """Upsert after any successful *incoming* session, password-verified
         or trust-verified alike (project plan, stage 8Б). A brand new entry
         starts untrusted - nobody is trusted automatically, only an
@@ -191,9 +261,15 @@ class TrustStore:
                 key_changed_warning=True,
                 direction="incoming",
             )
+        logger.info(
+            "TrustStore record_successful_session %s (incoming): %s [source=%s]",
+            device_id,
+            _changes(existing, self._records[key]),
+            source,
+        )
         self._save()
 
-    def record_outgoing_session(self, device_id: str) -> None:
+    def record_outgoing_session(self, device_id: str, *, source: Source) -> None:
         """Upsert after a connection *I* (the controller) successfully
         initiated (project plan, stage 8Е.3) - called right when the video
         track is handed over (see app/gui/main_window.py::_open_viewer).
@@ -221,9 +297,15 @@ class TrustStore:
             key_changed_warning=False,
             direction="outgoing",
         )
+        logger.info(
+            "TrustStore record_outgoing_session %s (outgoing): %s [source=%s]",
+            device_id,
+            _changes(existing, self._records[key]),
+            source,
+        )
         self._save()
 
-    def flag_key_changed(self, device_id: str, new_fingerprint: str) -> None:
+    def flag_key_changed(self, device_id: str, new_fingerprint: str, *, source: Source) -> None:
         """Called when a claimed-trusted device_id presents a *different*
         public key than what's on record (project plan, stage 8Б) -
         downgrades to untrusted with a warning. Deliberately separate from
@@ -233,6 +315,11 @@ class TrustStore:
         key: tuple[str, Direction] = (device_id, "incoming")
         existing = self._records.get(key)
         if existing is None:
+            logger.info(
+                "TrustStore flag_key_changed %s (incoming): no record, ignoring [source=%s]",
+                device_id,
+                source,
+            )
             return
         self._records[key] = TrustRecord(
             device_id=existing.device_id,
@@ -243,9 +330,15 @@ class TrustStore:
             key_changed_warning=True,
             direction="incoming",
         )
+        logger.info(
+            "TrustStore flag_key_changed %s (incoming): %s [source=%s]",
+            device_id,
+            _changes(existing, self._records[key]),
+            source,
+        )
         self._save()
 
-    def set_trusted(self, device_id: str, trusted: bool) -> None:
+    def set_trusted(self, device_id: str, trusted: bool, *, source: Source) -> None:
         """No-op (with a warning log) if ``device_id`` has no history yet -
         the "Подключения" screen only ever calls this on a row it's already
         displaying, which means a record necessarily exists; this is just
@@ -253,7 +346,11 @@ class TrustStore:
         key: tuple[str, Direction] = (device_id, "incoming")
         existing = self._records.get(key)
         if existing is None:
-            logger.warning("set_trusted(%s) - no history for this device, ignoring.", device_id)
+            logger.warning(
+                "set_trusted(%s) - no history for this device, ignoring. [source=%s]",
+                device_id,
+                source,
+            )
             return
         self._records[key] = TrustRecord(
             device_id=existing.device_id,
@@ -267,9 +364,15 @@ class TrustStore:
             key_changed_warning=False,
             direction="incoming",
         )
+        logger.info(
+            "TrustStore set_trusted %s (incoming): %s [source=%s]",
+            device_id,
+            _changes(existing, self._records[key]),
+            source,
+        )
         self._save()
 
-    def forget(self, device_id: str, direction: Direction) -> None:
+    def forget(self, device_id: str, direction: Direction, *, source: Source) -> None:
         """Removes exactly the ``(device_id, direction)`` entry (project
         plan, stage 8Е.3) - the other direction's record for the same
         device, if any, is untouched.
@@ -280,9 +383,28 @@ class TrustStore:
         separate flag to clear.
         """
         key = (device_id, direction)
-        if key not in self._records:
-            logger.warning("forget(%s, %s) - no such record, ignoring.", device_id, direction)
+        existing = self._records.get(key)
+        if existing is None:
+            logger.warning(
+                "forget(%s, %s) - no such record, ignoring. [source=%s]",
+                device_id,
+                direction,
+                source,
+            )
             return
+        # Logged before the delete, since afterwards there is nothing left to
+        # describe - and for an "incoming" record this line *is* the record of
+        # trust being revoked (see the docstring above).
+        logger.info(
+            "TrustStore forget %s (%s): removed (was trusted=%s, "
+            "fingerprint=%s, key_changed_warning=%s) [source=%s]",
+            device_id,
+            direction,
+            existing.trusted,
+            short_fingerprint(existing.public_key_fingerprint),
+            existing.key_changed_warning,
+            source,
+        )
         del self._records[key]
         self._save()
 

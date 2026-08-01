@@ -234,7 +234,7 @@ async def _run_trust_candidate_rejected_on_key_change(url: str, tmp_path: Path) 
     await host.stop_session()
     await asyncio.sleep(0.5)
 
-    trust_store.set_trusted(first_controller.device_id, True)
+    trust_store.set_trusted(first_controller.device_id, True, source="test")
 
     # Project plan, stage 8Ж: snapshot before the impostor connects, to
     # prove its rejected attempt doesn't touch history - flag_key_changed
